@@ -1,0 +1,16 @@
+# Copiare in collect.conf (stessa cartella di collect.sh, escluso da git).
+# Forma VAR="${VAR-valore}": una variabile passata da ambiente vince sul file.
+
+# Destinazione degli archivi: "host:/percorso" o "utente@host:/percorso".
+# Vuota = archivio lasciato solo in data/history.
+SCP_DEST="${SCP_DEST-}"
+SCP_USER="${SCP_USER-}"
+SCP_KEY="${SCP_KEY-$HOME/.ssh/id_ed25519}"
+SCP_PORT="${SCP_PORT-22}"
+
+# Cluster cephadm con piu' host _admin: stesso cron su tutti, raccoglie solo
+# l'host del MON leader del quorum.
+SOLO_SE_LEADER="${SOLO_SE_LEADER-0}"
+
+# CMD_TIMEOUT="${CMD_TIMEOUT-30}"
+# SAMPLE_INTERVAL="${SAMPLE_INTERVAL-0}"

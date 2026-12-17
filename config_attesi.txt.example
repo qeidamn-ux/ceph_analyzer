@@ -1,0 +1,7 @@
+# Parametri di 'ceph config dump' impostati di proposito su questo cluster:
+# non vengono contati come override dal modulo CONFIG.
+# Copiare in config_attesi.txt (accanto ad analyze.py, escluso da git).
+# Un nome per riga.
+#
+# Esempio: memoria OSD fissata dal deploy (01b, tune_osd_memory)
+# osd_memory_target

@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.mypy_cache/
+
+# Collected data — NEVER commit real cluster snapshots
+data/latest_run
+data/history/
+!data/history/.gitkeep
+!data/sample/
+
+# Collector runtime files
+collect.conf
+config_attesi.txt
+collect.log.1
+collect.log
+.collect.lock
+*.tar.gz
+*.tar.gz.sha256
+history_metrics.csv
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment / secrets
+.env
+.env.*
+credentials*
+*.pem
+*.key
+data/
+*.log
+__pycache__/

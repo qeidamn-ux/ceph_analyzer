@@ -1,0 +1,7 @@
+# Runtime dependencies: none.
+# ceph-analyzer uses only the Python standard library.
+#
+# Install dev/test dependencies with:
+#   pip install -e ".[dev]"
+# or:
+#   pip install -r requirements-dev.txt

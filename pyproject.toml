@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ceph-analyzer"
+version = "8.9.0"
+description = "Offline diagnostic framework for Ceph storage clusters"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.9"
+authors = [
+    {name = "Davide"},
+]
+keywords = ["ceph", "storage", "diagnostics", "kubernetes", "rook"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Monitoring",
+    "Topic :: System :: Systems Administration",
+]
+
+# Zero runtime dependencies — pure stdlib
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7,<10",
+    "pytest-cov>=4",
+    "ruff>=0.4",
+]
+
+# Layout piatto: senza questa sezione 'pip install' non include analyze.py e
+# history_analyze.py e i comandi ceph-analyzer* falliscono con
+# "No module named 'analyze'".
+[tool.setuptools]
+py-modules = ["analyze", "history_analyze"]
+
+[project.scripts]
+ceph-analyzer = "analyze:main"
+ceph-analyzer-history = "history_analyze:main"
+
+[tool.setuptools.packages.find]
+include = ["core*", "modules*"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = [
+    "E501",   # line too long — handled by formatter in most cases
+    "SIM108", # ternary — readability preference
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["core", "modules"]
+
+[tool.coverage.run]
+source = ["core", "modules"]
+omit = ["tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
