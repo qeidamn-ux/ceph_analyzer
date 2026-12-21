@@ -600,6 +600,18 @@ def test_latency_jump_ignores_zero_baseline_in_second_sample_and_history():
     assert build_facts(data(osd_perf=perf(2)), [], history_positive)["osd"]["latency_jump"] is True
 
 
+def test_every_rule_has_a_documented_runbook():
+    from pathlib import Path
+
+    runbooks_doc = (Path(__file__).resolve().parents[1] / "docs" / "runbooks.md").read_text(
+        encoding="utf-8"
+    )
+    runbook_ids = [rule.runbook for rule in RULES]
+    assert len(set(runbook_ids)) == len(RULES)
+    for runbook_id in runbook_ids:
+        assert f"## {runbook_id} " in runbooks_doc, runbook_id
+
+
 def test_correlator_rule_exception_is_explicit_error():
     from core.correlator import Rule
 

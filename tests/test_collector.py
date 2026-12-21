@@ -186,6 +186,28 @@ def test_collector_skips_when_another_collection_holds_lock(tmp_path):
     assert "gia' in corso" in (app / "collect.log").read_text(encoding="utf-8")
 
 
+def test_collector_manual_mode_prints_commands_without_collecting(tmp_path):
+    app = app_copy(tmp_path)
+
+    proc = subprocess.run(
+        ["/bin/bash", str(app / "collect.sh"), "--manual"],
+        cwd=str(app),
+        env=os.environ.copy(),
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "MODALITA MANUALE" in proc.stdout
+    assert "ceph" in proc.stdout and "latest_run" in proc.stdout
+    snapshots = [p for p in (app / "data" / "history").iterdir() if p.is_dir() and p.name[:2] == "20"]
+    assert len(snapshots) == 1
+    assert not list(snapshots[0].iterdir())
+    assert not (app / "data" / "latest_run").is_symlink()
+    assert not list((app / "data" / "history").glob("ceph_snapshot_*.tar.gz"))
+
+
 def test_collector_timeout_marks_command_as_warn(tmp_path):
     app, env, _ = _sandbox(tmp_path)
     _fake_bin(

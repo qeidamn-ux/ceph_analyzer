@@ -358,5 +358,11 @@ def test_every_module_survives_empty_data(module):
         result = module.analyze(data())
 
     assert isinstance(result["risk"], int)
+    assert 0 <= result["risk"] <= 100
+    assert isinstance(result["name"], str) and result["name"]
     assert isinstance(result["messages"], list)
+    assert all(isinstance(item, str) for item in result["messages"])
     assert isinstance(result["suggestions"], list)
+    assert all(isinstance(item, str) for item in result["suggestions"])
+    if "signals" in result:
+        assert isinstance(result["signals"], dict)

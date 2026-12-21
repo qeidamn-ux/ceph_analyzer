@@ -19,7 +19,7 @@ core/loader.py  -->  DataLoader.load_all()
   |                  Handles missing files, malformed JSON, format variants
   |
   +---> 30+ Analysis Modules (modules/*.py)
-  |       Each returns: { name, risk (0-100), messages, suggestions }
+  |       Each returns: { name, risk (0-100), messages, suggestions, signals? }
   |
   +---> core/facts.py  -->  build_facts()
   |       Normalizes raw data into structured facts
@@ -98,15 +98,27 @@ Design principles:
 - **No side effects**: rules never execute commands or make network calls.
 - **Graceful degradation**: each rule declares its `DATA_REQUIREMENTS`.
   If required data is missing, the rule returns `insufficient_data`
-  instead of a false negative.
+  instead of a false negative. Environment-specific rules return
+  `not_applicable`, and an unexpected rule exception is reported as
+  `error` without stopping the remaining rules.
 
 Each diagnosis includes:
-- `rule`: rule identifier (R1, R2, ...)
-- `status`: `triggered`, `not_triggered`, `insufficient_data`
+- `id`: rule identifier (`R1`, `R2`, ...)
+- `title`: short description
+- `status`: `matched`, `not_matched`, `insufficient_data`,
+  `not_applicable` or `error`
+- `severity`: `info`, `low`, `medium`, `high` or `critical`
 - `confidence`: 0.0 to 1.0
 - `evidence`: list of supporting facts
-- `action`: recommended remediation
-- `runbook`: reference to relevant procedure
+- `missing`: list of missing data fields or unavailable sources
+- `recommended_action`: remediation suggestion for matched rules
+- `runbook`: identifier `RB-xx` documented in
+  [runbooks.md](runbooks.md)
+- `reason` (for `not_applicable`) or `error` (for `error`) when applicable
+
+The diagnosis object also exposes aggregate lists/counts in
+`summary` (`matched`, `not_matched`, `insufficient_data`,
+`not_applicable`, `errors`, `alert_candidates`) and top-level `errors`.
 
 ### ReportBuilder (`core/report.py`)
 
@@ -136,6 +148,7 @@ def analyze(data: dict) -> dict
     "risk": 0,  # 0 (healthy) to 100 (critical)
     "messages": [],  # human-readable findings (list of str)
     "suggestions": [],  # remediation steps (list of str)
+    "signals": {},  # optional structured findings consumed by core/facts.py
 }
 ```
 
@@ -165,19 +178,6 @@ Modules run in troubleshooting-priority order (defined in `analyze.py`):
 6. **Control Plane**: mon, mon_scheduling, mgr, clock, orchestrator
 7. **Configuration**: version, config, balancer
 8. **Events**: crash, ceph_log_analysis
-
----
-
-## Finding Severity Levels
-
-Defined in `core/finding.py`:
-
-| Severity | Score Penalty | Meaning |
-|----------|---------------|---------|
-| `critical` | 25 points | Immediate action required |
-| `warning` | 10 points | Attention needed |
-| `info` | 0 points | Informational |
-| `ok` | 0 points | Healthy state confirmed |
 
 ---
 

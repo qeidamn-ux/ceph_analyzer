@@ -136,6 +136,7 @@ Each module exposes an `analyze(data) -> dict` function returning:
     "risk": 0,  # 0-100
     "messages": [...],  # human-readable findings
     "suggestions": [...],  # remediation steps
+    "signals": {...},  # optional structured findings for correlation rules
 }
 ```
 
@@ -152,7 +153,6 @@ ceph_analyzer/
 ├── collect.sh              # Data collection script
 ├── core/                   # Framework core
 │   ├── loader.py           # JSON loading & validation
-│   ├── finding.py          # Finding structure (severity levels)
 │   ├── facts.py            # Fact normalization for correlations
 │   ├── scoring.py          # Risk aggregation algorithm
 │   ├── correlator.py       # Correlation engine (R1-R20)
@@ -259,6 +259,9 @@ with CephFS enabled. No real cluster data is included.
 | R18 | Orchestrator daemon failures |
 | R19 | NFS cluster without module enabled |
 | R20 | Health status transition between snapshots |
+
+Each rule also carries a runbook identifier (`RB-01` ... `RB-20`); see
+[docs/runbooks.md](docs/runbooks.md) for the initial checks and actions.
 
 ---
 
