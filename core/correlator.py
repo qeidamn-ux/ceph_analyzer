@@ -29,7 +29,7 @@ DATA_REQUIREMENTS = {
     "R11": ("health_detail", "mon_pods_k8s"),
     "R12": ("mds_cache_status_by_daemon", "mds_perf_dump_by_daemon"),
     "R13": ("mds_blocked_ops_by_daemon", "mds_session_ls_by_daemon"),
-    "R14": ("mds_session_ls_by_daemon", "auth", "ceph_log"),
+    "R14": ("cephfs_clients", "auth", "ceph_log"),
     "R15": ("crash", "ceph_log"),
     "R16": ("history", "osd_df"),
     "R17": ("pool_autoscale", "df"),
@@ -694,14 +694,23 @@ class Correlator:
             try:
                 evidence = rule.evaluate(self.facts) or []
             except Exception as error:  # una regola non deve bloccare le altre
-                evidence = []
-                missing = [f"errore regola: {error}"]
+                correlations.append(
+                    {
+                        "id": rule.id,
+                        "title": rule.title,
+                        "status": "error",
+                        "confidence": rule.confidence,
+                        "severity": rule.severity,
+                        "evidence": [],
+                        "missing": [],
+                        "error": str(error),
+                        "recommended_action": "",
+                        "runbook": rule.runbook,
+                    }
+                )
+                continue
 
-            if missing:
-                status = "insufficient_data"
-            else:
-                status = "matched" if evidence else "not_matched"
-
+            status = "matched" if evidence else "not_matched"
             correlations.append(
                 {
                     "id": rule.id,
@@ -718,6 +727,7 @@ class Correlator:
 
         matched = [item["id"] for item in correlations if item["status"] == "matched"]
         insufficient = [item["id"] for item in correlations if item["status"] == "insufficient_data"]
+        errors = [item["id"] for item in correlations if item["status"] == "error"]
         return {
             "framework_version": "8.9",
             "engine": "core.correlator",
@@ -725,11 +735,13 @@ class Correlator:
             "correlations": correlations,
             "matched": matched,
             "insufficient_data": insufficient,
+            "errors": errors,
             "summary": {
                 "matched": len(matched),
                 "not_matched": sum(1 for item in correlations if item["status"] == "not_matched"),
                 "insufficient_data": len(insufficient),
                 "not_applicable": sum(1 for item in correlations if item["status"] == "not_applicable"),
+                "errors": len(errors),
                 "alert_candidates": sum(
                     1
                     for item in correlations

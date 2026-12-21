@@ -29,6 +29,7 @@ class ReportBuilder:
             f"match: {summary.get('matched', 0)}; "
             f"dati insufficienti: {summary.get('insufficient_data', 0)}; "
             f"non applicabili: {summary.get('not_applicable', 0)}; "
+            f"errori: {summary.get('errors', 0)}; "
             f"candidati alert: {summary.get('alert_candidates', 0)}\n"
         )
 
@@ -44,6 +45,8 @@ class ReportBuilder:
                 print(f"  Evidenza: {evidence}")
             for missing in item.get("missing", []):
                 print(f"  Dato mancante: {missing}")
+            if item.get("error"):
+                print(f"  Errore: {item['error']}")
             if item.get("recommended_action"):
                 print(f"  Azione consigliata: {item['recommended_action']}")
             if item.get("runbook"):

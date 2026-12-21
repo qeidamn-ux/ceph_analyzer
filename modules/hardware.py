@@ -1,11 +1,11 @@
 """Confronto latenza OSD per device class e modelli hardware.
 
 Seeds delle correlazioni R1/R2: un outlier isolato va gestito come singolo
-disco, piu' OSD lenti sulla stessa classe/host indicano un bottleneck
-condiviso (rete/controller) e non giustificano sostituzioni multiple.
+disco, piu' OSD lenti sullo stesso host indicano un bottleneck condiviso
+(rete/controller) e non giustificano sostituzioni multiple.
 """
 
-from ._common import as_dict, as_list, as_number, device_classes, median
+from ._common import as_dict, as_list, as_number, device_classes, median, osd_host_map
 
 OUTLIER_RATIO = 5.0
 SHARED_RATIO = 3.0
@@ -38,6 +38,7 @@ def analyze(data):
         "risk": 0,
         "messages": [],
         "suggestions": [],
+        "signals": {"outlier_osds": []},
     }
 
     latencies = _latencies(data)
@@ -46,6 +47,7 @@ def analyze(data):
         return result
 
     classes = device_classes(data.get("device_class"))
+    osd_hosts = osd_host_map(data)
     metadata = {}
     for entry in _metadata(data):
         if entry.get("id") is not None:
@@ -69,6 +71,7 @@ def analyze(data):
         outliers = [(osd_id, latency) for osd_id, latency in values.items() if latency > baseline * OUTLIER_RATIO]
         for osd_id, latency in sorted(outliers):
             outlier_baselines[osd_id] = baseline
+            result["signals"]["outlier_osds"].append(str(osd_id))
             result["risk"] += 35
             result["messages"].append(
                 f"osd.{osd_id} ({device_class}): latenza {latency:.1f} ms "
@@ -79,17 +82,19 @@ def analyze(data):
             )
 
         slow = [osd_id for osd_id, latency in values.items() if latency > baseline * SHARED_RATIO]
-        if len(slow) > 1:
-            hosts = {as_dict(metadata.get(osd_id)).get("host") for osd_id in slow}
-            if len(hosts - {None}) <= 1:
-                result["risk"] += 30
-                result["messages"].append(
-                    f"Più OSD lenti sulla stessa classe/host ({', '.join('osd.' + i for i in sorted(slow))}) "
-                    "— possibile bottleneck condiviso (R2)"
-                )
-                result["suggestions"].append(
-                    "Verificare rete, controller e carico dell'host prima di sostituire i dischi"
-                )
+        if (
+            len(slow) > 1
+            and all(osd_hosts.get(osd_id) for osd_id in slow)
+            and len({osd_hosts[osd_id] for osd_id in slow}) == 1
+        ):
+            result["risk"] += 30
+            result["messages"].append(
+                f"Più OSD lenti sullo stesso host ({', '.join('osd.' + i for i in sorted(slow))}) "
+                "— possibile bottleneck condiviso (R2)"
+            )
+            result["suggestions"].append(
+                "Verificare rete, controller e carico dell'host prima di sostituire i dischi"
+            )
 
         models = {
             as_dict(metadata.get(osd_id)).get("device_model")
@@ -125,5 +130,6 @@ def analyze(data):
     if result["risk"] == 0:
         result["messages"].append("Nessun outlier di latenza rilevante per device class")
 
+    result["signals"]["outlier_osds"] = sorted(set(result["signals"]["outlier_osds"]))
     result["risk"] = min(result["risk"], 100)
     return result

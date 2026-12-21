@@ -18,6 +18,7 @@ import sys
 from core.correlator import Correlator
 from core.facts import build_facts
 from core.loader import DataLoader
+from core.paths import default_data_dir, default_history_dir
 from core.report import ReportBuilder
 from core.scoring import ScoreEngine
 from modules import (
@@ -58,12 +59,6 @@ from modules import (
     version,
 )
 
-# Percorsi relativi alla cartella dello script (come history_analyze.py e
-# collect.sh), non alla directory corrente: da cron o da un'altra cartella
-# 'data/latest_run' relativo non esisterebbe.
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_PATH = os.path.join(SCRIPT_DIR, "data", "latest_run")
-HISTORY_PATH = os.path.join(SCRIPT_DIR, "data", "history")
 FRAMEWORK_VERSION = "8.9"
 
 EXIT_OK = 0
@@ -83,6 +78,8 @@ def _score(value):
 
 
 def build_parser():
+    data_default = default_data_dir()
+    history_default = default_history_dir()
     parser = argparse.ArgumentParser(
         description="Analisi dello snapshot Ceph corrente (framework 8.9)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -90,21 +87,21 @@ def build_parser():
             "Codici di uscita:\n"
             "  0  report prodotto correttamente\n"
             "  2  argomenti non validi\n"
-            "  3  almeno un modulo ha generato un'eccezione\n"
+            "  3  almeno un modulo o una regola di correlazione ha generato un'eccezione\n"
             "  4  score inferiore alla soglia --fail-under\n"
         ),
     )
     parser.add_argument(
         "--data-dir",
         metavar="PATH",
-        default=DATA_PATH,
-        help=f"directory dello snapshot corrente (default: {DATA_PATH})",
+        default=data_default,
+        help=f"directory dello snapshot corrente (default: {data_default})",
     )
     parser.add_argument(
         "--history-dir",
         metavar="PATH",
-        default=HISTORY_PATH,
-        help=f"directory degli snapshot storici (default: {HISTORY_PATH})",
+        default=history_default,
+        help=f"directory degli snapshot storici (default: {history_default})",
     )
     parser.add_argument(
         "--no-history",
@@ -282,7 +279,7 @@ def main(argv=None):
         print("Input directory:", args.data_dir)
         ReportBuilder(modules_results, final_score, diagnosis).print_console()
 
-    if any(m.get("error") for m in modules_results):
+    if any(m.get("error") for m in modules_results) or diagnosis.get("errors"):
         return EXIT_MODULE_ERROR
     if args.fail_under is not None and final_score < args.fail_under:
         print(

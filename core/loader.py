@@ -151,6 +151,29 @@ class DataLoader:
             "nodes_k8s": self._load("nodes_k8s.json", default={}),
         }
 
+    def _history_snapshot_dirs(self, history_dir, max_snapshots):
+        """Directory snapshot storiche valide, escluso lo snapshot corrente.
+
+        Lo snapshot corrente e' ``self.base_path`` (anche quando non e'
+        raggiungibile tramite il symlink ``latest_run``): il confronto usa i
+        path reali, non il solo symlink.
+        """
+        import glob as _glob
+        import os as _os
+
+        if not _os.path.isdir(history_dir):
+            return []
+
+        current = _os.path.realpath(self.base_path)
+        snapshot_dirs = sorted(
+            d
+            for d in _glob.glob(_os.path.join(history_dir, "*"))
+            if _os.path.isdir(d)
+            and re.fullmatch(r"20\d{6}_\d{6}$", _os.path.basename(d))
+            and _os.path.realpath(d) != current
+        )
+        return snapshot_dirs[-max_snapshots:]
+
     def load_history_cache_status(self, history_dir, max_snapshots=5):
         """Carica mds_cache_status_by_daemon E mds_pods_k8s dagli ultimi N
         snapshot storici (esclude lo snapshot corrente, caricato a parte da
@@ -172,25 +195,7 @@ class DataLoader:
                  ordinata dal piu' vecchio al piu' recente. Snapshot senza
                  dati di cache vengono saltati silenziosamente.
         """
-        import glob as _glob
-        import os as _os
-
-        if not _os.path.isdir(history_dir):
-            return []
-
-        # data/latest_run e' un symlink a history/<timestamp>: lo snapshot
-        # corrente e' gia' caricato da load_all() e non deve essere incluso
-        # anche nello storico (duplicherebbe lo stesso punto nel trend).
-        latest = _os.path.realpath(_os.path.join(_os.path.dirname(history_dir), "latest_run"))
-
-        snapshot_dirs = sorted(
-            d
-            for d in _glob.glob(_os.path.join(history_dir, "*"))
-            if _os.path.isdir(d)
-            and re.fullmatch(r"20\d{6}_\d{6}$", _os.path.basename(d))
-            and _os.path.realpath(d) != latest
-        )
-        snapshot_dirs = snapshot_dirs[-max_snapshots:]
+        snapshot_dirs = self._history_snapshot_dirs(history_dir, max_snapshots)
 
         results = []
         for snap_dir in snapshot_dirs:
@@ -209,21 +214,9 @@ class DataLoader:
         sempre l'intero snapshot storico sarebbe costoso e inutile.
         Ritorna una lista ordinata dal piu' vecchio al piu' recente.
         """
-        import glob as _glob
         import os as _os
 
-        if not _os.path.isdir(history_dir):
-            return []
-
-        latest = _os.path.realpath(_os.path.join(_os.path.dirname(history_dir), "latest_run"))
-        snapshot_dirs = sorted(
-            d
-            for d in _glob.glob(_os.path.join(history_dir, "*"))
-            if _os.path.isdir(d)
-            and re.fullmatch(r"20\d{6}_\d{6}$", _os.path.basename(d))
-            and _os.path.realpath(d) != latest
-        )
-        snapshot_dirs = snapshot_dirs[-max_snapshots:]
+        snapshot_dirs = self._history_snapshot_dirs(history_dir, max_snapshots)
 
         results = []
         for snap_dir in snapshot_dirs:

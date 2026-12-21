@@ -85,6 +85,7 @@ def test_collector_creates_symlink_and_transfers_archive(tmp_path):
     snapshots = sorted(p for p in (app / "data" / "history").iterdir() if p.is_dir() and p.name[:2] == "20")
     assert len(snapshots) == 1
     assert snapshots[0].name.startswith("20")
+    assert not any(p.name.startswith(".tmp_") for p in (app / "data" / "history").iterdir())
     # Ogni comando e' stato eseguito: lo snapshot contiene piu' file.
     assert len(list(snapshots[0].glob("*.json"))) >= 40
     assert (app / "data" / "latest_run").is_symlink()
@@ -201,9 +202,69 @@ def test_collector_timeout_marks_command_as_warn(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert elapsed < 20
     snapshot = next(p for p in (app / "data" / "history").iterdir() if p.is_dir() and p.name[:2] == "20")
-    assert (snapshot / "status.json").stat().st_size == 0
+    assert not (snapshot / "status.json").exists()
     manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["commands"]["status.json"] == "warn"
+
+
+def test_collector_discards_empty_and_invalid_json_outputs(tmp_path):
+    app, env, _ = _sandbox(tmp_path)
+    _fake_bin(
+        tmp_path,
+        "ceph",
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *'-s -f json'*) : ;;\n"
+        "  *'versions -f json'*) printf 'not json' ;;\n"
+        "  *'-f json'*) printf '{}' ;;\n"
+        "esac\n"
+        "exit 0\n",
+    )
+
+    proc = _run_collector(app, env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    snapshot = next(p for p in (app / "data" / "history").iterdir() if p.is_dir() and p.name[:2] == "20")
+    assert not (snapshot / "status.json").exists()
+    assert not (snapshot / "versions.json").exists()
+    assert not any(p.name.endswith(".tmp") for p in snapshot.iterdir())
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["commands"]["status.json"] == "empty"
+    assert manifest["commands"]["versions.json"] == "invalid_json"
+
+
+def test_collector_sanitizes_per_filesystem_and_daemon_names(tmp_path):
+    app, env, _ = _sandbox(tmp_path)
+    _fake_bin(
+        tmp_path,
+        "ceph",
+        "#!/bin/sh\n"
+        "case \"$*\" in\n"
+        "  *'fs ls -f json'*) printf '[{\"name\":\"fs/one name\"}]' ;;\n"
+        "  *'fs status'*) printf '{\"mdsmap\":[{\"name\":\"mds/a b\",\"state\":\"active\"}]}' ;;\n"
+        "  *'-s -f json'*) printf '{\"health\":{\"status\":\"HEALTH_OK\"}}' ;;\n"
+        "  *'versions -f json'*) printf '{\"overall\":{\"ceph version 19.2.0 squid\":1}}' ;;\n"
+        "  *'-f json'*) printf '{}' ;;\n"
+        "esac\n"
+        "exit 0\n",
+    )
+
+    proc = _run_collector(app, env)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    snapshot = next(p for p in (app / "data" / "history").iterdir() if p.is_dir() and p.name[:2] == "20")
+    for name in (
+        "damage_fs_one_name.json",
+        "subvolgroup_fs_one_name.json",
+        "mds_perf_dump_mds_a_b.json",
+        "mds_cache_status_mds_a_b.json",
+        "mds_session_ls_mds_a_b.json",
+        "mds_blocked_ops_mds_a_b.json",
+    ):
+        assert (snapshot / name).is_file(), name
+    manifest = json.loads((snapshot / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["commands"]["damage_fs_one_name.json"] == "ok"
+    assert manifest["commands"]["mds_perf_dump_mds_a_b.json"] == "ok"
 
 
 def test_collector_retention_removes_old_archives_too(tmp_path):

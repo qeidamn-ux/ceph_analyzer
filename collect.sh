@@ -100,7 +100,28 @@ echo "====== $(date '+%Y-%m-%d %H:%M:%S') ======"
 HISTORY_DIR="$SCRIPT_DIR/data/history"
 LATEST_LINK="$SCRIPT_DIR/data/latest_run"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-OUT_DIR="$HISTORY_DIR/$TIMESTAMP"
+FINAL_OUT_DIR="$HISTORY_DIR/$TIMESTAMP"
+if [[ "$MODE" == "online" ]]; then
+    # Raccolta in una directory nascosta: lo snapshot diventa visibile solo
+    # dopo manifest/redazione e con un mv atomico sulla stessa partizione.
+    STAGING_DIR="$HISTORY_DIR/.tmp_$TIMESTAMP"
+    OUT_DIR="$STAGING_DIR"
+else
+    STAGING_DIR=""
+    OUT_DIR="$FINAL_OUT_DIR"
+fi
+PUBLISHED=0
+
+cleanup_staging() {
+    if [[ "${PUBLISHED:-0}" != "1" && -n "${STAGING_DIR:-}" && -d "$STAGING_DIR" ]]; then
+        rm -rf -- "$STAGING_DIR"
+    fi
+}
+if [[ "$MODE" == "online" ]]; then
+    trap cleanup_staging EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+fi
 
 KEEP_DAYS=30
 
@@ -309,47 +330,64 @@ record_result() {
 }
 
 valid_json() {
-    # Alcuni comandi rispondono con exit 0 ma senza JSON (es. 'mds dump' su
-    # Squid senza CephFS): il file verrebbe poi segnalato come malformato.
-    [[ -s "$1" ]] || return 0
+    # Un file vuoto non e' JSON valido: va scartato come output assente.
+    [[ -s "$1" ]] || return 1
     python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null
+}
+
+safe_filename_part() {
+    printf '%s' "$1" | tr -c '[:alnum:]._-' '_'
+}
+
+publish_json_output() {
+    local outfile="$1"
+    local tmpfile="$2"
+    if [[ ! -s "$tmpfile" ]]; then
+        rm -f -- "$tmpfile" "$OUT_DIR/$outfile"
+        echo "WARN $outfile (output vuoto, file scartato)"
+        record_result "$outfile" "empty"
+        return 0
+    fi
+    if ! valid_json "$tmpfile"; then
+        rm -f -- "$tmpfile" "$OUT_DIR/$outfile"
+        echo "WARN $outfile (output non JSON, file scartato)"
+        record_result "$outfile" "invalid_json"
+        return 0
+    fi
+    mv -f -- "$tmpfile" "$OUT_DIR/$outfile"
+    echo "OK  $outfile"
+    record_result "$outfile" "ok"
+}
+
+run_json_output() {
+    # Esegue un comando che deve produrre JSON in un file temporaneo e lo
+    # pubblica solo se il comando riesce e l'output e' JSON non vuoto.
+    local outfile="$1"
+    local warn_detail="$2"
+    shift 2
+    local tmpfile="$OUT_DIR/.${outfile}.tmp"
+    rm -f -- "$tmpfile"
+    if "$@" > "$tmpfile" 2>/dev/null; then
+        publish_json_output "$outfile" "$tmpfile"
+    else
+        # comando fallito: nessun output parziale (nemmeno JSON valido) resta
+        rm -f -- "$tmpfile" "$OUT_DIR/$outfile"
+        echo "WARN $outfile ($warn_detail)"
+        record_result "$outfile" "warn"
+    fi
 }
 
 run_cmd() {
     local outfile="$1"; shift
-    if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" "$@" -f json \
-        > "$OUT_DIR/$outfile" 2>/dev/null; then
-        if ! valid_json "$OUT_DIR/$outfile"; then
-            rm -f "$OUT_DIR/$outfile"
-            echo "WARN $outfile (output non JSON, file scartato)"
-            record_result "$outfile" "invalid_json"
-            return 0
-        fi
-        echo "OK  $outfile"
-        record_result "$outfile" "ok"
-    else
-        # comando fallito: l'output parziale (es. 'mds dump' su Squid, che esce
-        # con errore dopo aver scritto testo) non va lasciato come JSON rotto
-        valid_json "$OUT_DIR/$outfile" || rm -f "$OUT_DIR/$outfile"
-        echo "WARN $outfile (errore o timeout ${CMD_TIMEOUT}s ignorato)"
-        record_result "$outfile" "warn"
-    fi
+    run_json_output "$outfile" "errore o timeout ${CMD_TIMEOUT}s ignorato" \
+        run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" "$@" -f json
 }
 
 # Comandi con output json nativo (NON accettano '-f json')
 run_special() {
     local outfile="$1"; shift
-    if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" "$@" \
-        > "$OUT_DIR/$outfile" 2>/dev/null; then
-        echo "OK  $outfile"
-        record_result "$outfile" "ok"
-    else
-        # comando fallito: l'output parziale (es. 'mds dump' su Squid, che esce
-        # con errore dopo aver scritto testo) non va lasciato come JSON rotto
-        valid_json "$OUT_DIR/$outfile" || rm -f "$OUT_DIR/$outfile"
-        echo "WARN $outfile (errore o timeout ${CMD_TIMEOUT}s ignorato)"
-        record_result "$outfile" "warn"
-    fi
+    run_json_output "$outfile" "errore o timeout ${CMD_TIMEOUT}s ignorato" \
+        run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" "$@"
 }
 
 cleanup_history() {
@@ -386,8 +424,10 @@ sanitize_auth_file() {
     # prima che lo snapshot venga tar-izzato e spedito via SCP.
     local auth_file="$OUT_DIR/auth.json"
     [[ -s "$auth_file" ]] || return 0
+    local auth_tmp="$OUT_DIR/.auth.json.tmp"
+    rm -f -- "$auth_tmp"
 
-    python3 - "$auth_file" <<'PY'
+    if ! python3 - "$auth_file" "$auth_tmp" <<'PY'
 import json
 import sys
 
@@ -409,6 +449,7 @@ def scrub(value):
 
 
 path = sys.argv[1]
+out_path = sys.argv[2]
 try:
     with open(path) as handle:
         payload = json.load(handle)
@@ -418,9 +459,22 @@ except (OSError, ValueError) as exc:
     print(f"WARN auth.json non analizzabile ({exc}), contenuto rimosso", file=sys.stderr)
     payload = {"auth_dump": []}
 
-with open(path, "w") as handle:
+with open(out_path, "w") as handle:
     json.dump(scrub(payload), handle)
 PY
+    then
+        rm -f -- "$auth_tmp" "$auth_file"
+        echo "WARN auth.json (redazione fallita, file rimosso)"
+        record_result "auth.json" "warn"
+        return 0
+    fi
+    if ! valid_json "$auth_tmp"; then
+        rm -f -- "$auth_tmp" "$auth_file"
+        echo "WARN auth.json (redazione non valida, file rimosso)"
+        record_result "auth.json" "invalid_json"
+        return 0
+    fi
+    mv -f -- "$auth_tmp" "$auth_file"
     echo "OK  auth.json (segreti redatti)"
 }
 
@@ -458,13 +512,21 @@ PY
     local pool safe outfile tmpfile
     while IFS= read -r pool; do
         [[ -n "$pool" ]] || continue
-        safe=$(printf '%s' "$pool" | tr -c '[:alnum:]._-' '_')
+        safe=$(safe_filename_part "$pool")
         outfile="pool_settings_${safe}.json"
         tmpfile="$OUT_DIR/.${outfile}.tmp"
+        local processed_tmp="$OUT_DIR/.${outfile}.proc.tmp"
+        rm -f -- "$tmpfile" "$processed_tmp"
 
         if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" osd pool get "$pool" all -f json \
             > "$tmpfile" 2>/dev/null; then
-            python3 - "$tmpfile" "$OUT_DIR/$outfile" "$pool" <<'PY'
+            if [[ ! -s "$tmpfile" ]]; then
+                rm -f -- "$tmpfile" "$processed_tmp" "$OUT_DIR/$outfile"
+                echo "WARN $outfile (output vuoto, file scartato)"
+                record_result "$outfile" "empty"
+                continue
+            fi
+            python3 - "$tmpfile" "$processed_tmp" "$pool" <<'PY'
 import json
 import sys
 
@@ -490,11 +552,10 @@ else:
 with open(sys.argv[2], "w") as handle:
     json.dump(payload, handle)
 PY
-            rm -f "$tmpfile"
-            echo "OK  $outfile"
-            record_result "$outfile" "ok"
+            publish_json_output "$outfile" "$processed_tmp"
+            rm -f -- "$tmpfile"
         else
-            rm -f "$tmpfile"
+            rm -f -- "$tmpfile" "$processed_tmp" "$OUT_DIR/$outfile"
             echo "WARN $outfile (osd pool get all non riuscito)"
             record_result "$outfile" "warn"
         fi
@@ -617,25 +678,37 @@ PY
 package_and_send() {
     local src_dir="$1"
     local tar_name="ceph_snapshot_${TIMESTAMP}.tar.gz"
-    local tar_path
-    tar_path="$(dirname "$src_dir")/$tar_name"
+    local archive_dir
+    archive_dir="$(dirname "$src_dir")"
+    local tar_path="$archive_dir/$tar_name"
+    local tmp_tar="$archive_dir/.${tar_name}.tmp"
 
     echo ""
     echo "=================================================="
     echo "[ Packaging ]"
     echo "Creazione archivio: $tar_path"
-    tar -czf "$tar_path" -C "$(dirname "$src_dir")" "$(basename "$src_dir")"
+    rm -f -- "$tmp_tar"
+    if ! tar -czf "$tmp_tar" -C "$archive_dir" "$(basename "$src_dir")"; then
+        rm -f -- "$tmp_tar"
+        echo "ERRORE  Creazione archivio fallita"
+        return 1
+    fi
+    mv -f -- "$tmp_tar" "$tar_path"
     local size
     size=$(du -sh "$tar_path" | cut -f1)
     echo "OK  $tar_name  ($size)"
 
     # Checksum sidecar in formato compatibile con 'sha256sum -c'.
     local checksum_name="${tar_name}.sha256"
-    local checksum_path="${tar_path}.sha256"
-    (
-        cd "$(dirname "$tar_path")"
-        sha256sum "$tar_name" > "$checksum_name"
-    )
+    local checksum_path="$archive_dir/$checksum_name"
+    local tmp_checksum="$archive_dir/.${checksum_name}.tmp"
+    rm -f -- "$tmp_checksum"
+    if ! (cd "$archive_dir" && sha256sum "$tar_name" > "$tmp_checksum"); then
+        rm -f -- "$tmp_checksum"
+        echo "ERRORE  Creazione checksum fallita"
+        return 1
+    fi
+    mv -f -- "$tmp_checksum" "$checksum_path"
     local checksum
     checksum=$(cut -d' ' -f1 "$checksum_path")
     echo "OK  $checksum_name  ($checksum)"
@@ -677,22 +750,18 @@ try:
 except Exception:
     pass" 2>/dev/null || true)
 
-    for fs in $FS_NAMES; do
-        if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${fs}:0" damage ls -f json > "$OUT_DIR/damage_${fs}.json" 2>/dev/null; then
-            echo "OK  damage_${fs}.json"
-            record_result "damage_${fs}.json" "ok"
-        else
-            echo "WARN damage_${fs}.json (errore o timeout ignorato)"
-            record_result "damage_${fs}.json" "warn"
-        fi
+    local fs safe_fs outfile mds_daemon safe_daemon
+    while IFS= read -r fs; do
+        [[ -n "$fs" ]] || continue
+        safe_fs=$(safe_filename_part "$fs")
 
-        if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" fs subvolumegroup ls "$fs" -f json > "$OUT_DIR/subvolgroup_${fs}.json" 2>/dev/null; then
-            echo "OK  subvolgroup_${fs}.json"
-            record_result "subvolgroup_${fs}.json" "ok"
-        else
-            echo "WARN subvolgroup_${fs}.json (errore o timeout ignorato)"
-            record_result "subvolgroup_${fs}.json" "warn"
-        fi
+        outfile="damage_${safe_fs}.json"
+        run_json_output "$outfile" "errore o timeout ignorato" \
+            run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${fs}:0" damage ls -f json
+
+        outfile="subvolgroup_${safe_fs}.json"
+        run_json_output "$outfile" "errore o timeout ignorato" \
+            run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" fs subvolumegroup ls "$fs" -f json
 
         MDS_DAEMONS=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" fs status "$fs" -f json 2>/dev/null | python3 -c \
           "import json,sys
@@ -703,25 +772,17 @@ try:
 except Exception:
     pass" 2>/dev/null || true)
 
-        for mds_daemon in $MDS_DAEMONS; do
-            if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" perf dump -f json \
-                > "$OUT_DIR/mds_perf_dump_${mds_daemon}.json" 2>/dev/null; then
-                echo "OK  mds_perf_dump_${mds_daemon}.json"
-                record_result "mds_perf_dump_${mds_daemon}.json" "ok"
-            else
-                echo "WARN mds_perf_dump_${mds_daemon}.json (errore o timeout ignorato)"
-                record_result "mds_perf_dump_${mds_daemon}.json" "warn"
-            fi
+        while IFS= read -r mds_daemon; do
+            [[ -n "$mds_daemon" ]] || continue
+            safe_daemon=$(safe_filename_part "$mds_daemon")
+            outfile="mds_perf_dump_${safe_daemon}.json"
+            run_json_output "$outfile" "errore o timeout ignorato" \
+                run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" perf dump -f json
 
-            if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" cache status -f json \
-                > "$OUT_DIR/mds_cache_status_${mds_daemon}.json" 2>/dev/null; then
-                echo "OK  mds_cache_status_${mds_daemon}.json"
-                record_result "mds_cache_status_${mds_daemon}.json" "ok"
-            else
-                echo "WARN mds_cache_status_${mds_daemon}.json (errore o timeout ignorato)"
-                record_result "mds_cache_status_${mds_daemon}.json" "warn"
-            fi
-        done
+            outfile="mds_cache_status_${safe_daemon}.json"
+            run_json_output "$outfile" "errore o timeout ignorato" \
+                run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" cache status -f json
+        done <<< "$MDS_DAEMONS"
 
         # session ls: solo sul/i daemon ATTIVO/I (lo standby-replay non
         # gestisce sessioni client proprie)
@@ -735,29 +796,21 @@ try:
 except Exception:
     pass" 2>/dev/null || true)
 
-        for mds_daemon in $ACTIVE_MDS_DAEMONS; do
-            if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" session ls -f json \
-                > "$OUT_DIR/mds_session_ls_${mds_daemon}.json" 2>/dev/null; then
-                echo "OK  mds_session_ls_${mds_daemon}.json"
-                record_result "mds_session_ls_${mds_daemon}.json" "ok"
-            else
-                echo "WARN mds_session_ls_${mds_daemon}.json (errore o timeout ignorato)"
-                record_result "mds_session_ls_${mds_daemon}.json" "warn"
-            fi
+        while IFS= read -r mds_daemon; do
+            [[ -n "$mds_daemon" ]] || continue
+            safe_daemon=$(safe_filename_part "$mds_daemon")
+            outfile="mds_session_ls_${safe_daemon}.json"
+            run_json_output "$outfile" "errore o timeout ignorato" \
+                run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" session ls -f json
 
             # dump_blocked_ops: rileva richieste bloccate da tempo anomalo
             # (deadlock nella macchina a stati dei lock), non solo il volume
             # di scrittura o il trim del journal — vedi mds_lock_deadlock.py
-            if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" dump_blocked_ops -f json \
-                > "$OUT_DIR/mds_blocked_ops_${mds_daemon}.json" 2>/dev/null; then
-                echo "OK  mds_blocked_ops_${mds_daemon}.json"
-                record_result "mds_blocked_ops_${mds_daemon}.json" "ok"
-            else
-                echo "WARN mds_blocked_ops_${mds_daemon}.json (errore o timeout ignorato)"
-                record_result "mds_blocked_ops_${mds_daemon}.json" "warn"
-            fi
-        done
-    done
+            outfile="mds_blocked_ops_${safe_daemon}.json"
+            run_json_output "$outfile" "errore o timeout ignorato" \
+                run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" dump_blocked_ops -f json
+        done <<< "$ACTIVE_MDS_DAEMONS"
+    done <<< "$FS_NAMES"
 
     # Kubernetes MDS/MON pod status e nodi: SOLO se l'ambiente Ceph rilevato
     # e' davvero Rook (CEPH_CMD instradato via kubectl + rook-ceph-tools).
@@ -768,33 +821,16 @@ except Exception:
        run_timeout "$CMD_TIMEOUT" kubectl get deploy -n "$ROOK_NAMESPACE" rook-ceph-tools >/dev/null 2>&1; then
         echo ""
         echo "[ Kubernetes MDS Pod Status ]"
-        if run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mds -o json \
-            > "$OUT_DIR/mds_pods_k8s.json" 2>/dev/null; then
-            echo "OK  mds_pods_k8s.json"
-            record_result "mds_pods_k8s.json" "ok"
-        else
-            echo "WARN mds_pods_k8s.json (errore o timeout, o cluster non-rook)"
-            record_result "mds_pods_k8s.json" "warn"
-        fi
+        run_json_output "mds_pods_k8s.json" "errore o timeout, o cluster non-rook" \
+            run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mds -o json
 
         echo ""
         echo "[ Kubernetes MON Pod Status / Node Scheduling ]"
-        if run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mon -o json \
-            > "$OUT_DIR/mon_pods_k8s.json" 2>/dev/null; then
-            echo "OK  mon_pods_k8s.json"
-            record_result "mon_pods_k8s.json" "ok"
-        else
-            echo "WARN mon_pods_k8s.json (errore o timeout, o cluster non-rook)"
-            record_result "mon_pods_k8s.json" "warn"
-        fi
+        run_json_output "mon_pods_k8s.json" "errore o timeout, o cluster non-rook" \
+            run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mon -o json
 
-        if run_timeout "$CMD_TIMEOUT" kubectl get nodes -o json > "$OUT_DIR/nodes_k8s.json" 2>/dev/null; then
-            echo "OK  nodes_k8s.json"
-            record_result "nodes_k8s.json" "ok"
-        else
-            echo "WARN nodes_k8s.json (errore o timeout ignorato)"
-            record_result "nodes_k8s.json" "warn"
-        fi
+        run_json_output "nodes_k8s.json" "errore o timeout ignorato" \
+            run_timeout "$CMD_TIMEOUT" kubectl get nodes -o json
     elif command -v kubectl >/dev/null 2>&1; then
         echo "INFO: salto raccolta pod/nodi Kubernetes: ambiente Ceph non Rook "
         echo "      o rook-ceph-tools non verificato (${CEPH_CMD[0]:-})"
@@ -835,18 +871,24 @@ if [[ "$MODE" == "online" ]]; then
     # Distinguere il fallimento del comando Ceph dall'assenza di slow ops:
     # il vecchio `|| echo` scriveva "No slow ops detected" anche quando
     # 'ceph health detail' non era riuscito.
+    slow_src="$OUT_DIR/.slow_ops_summary.txt.src"
+    slow_out="$OUT_DIR/slow_ops_summary.txt"
+    rm -f -- "$slow_src"
     if health_detail_json=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" health detail -f json 2>/dev/null); then
         if printf '%s\n' "$health_detail_json" | \
-            grep -i "slow\|request" > "$OUT_DIR/slow_ops_summary.txt"; then
+            grep -i "slow\|request" > "$slow_src"; then
+            mv -f -- "$slow_src" "$slow_out"
             echo "OK  slow_ops_summary.txt"
             record_result "slow_ops_summary.txt" "ok"
         else
-            echo "No slow ops detected" > "$OUT_DIR/slow_ops_summary.txt"
+            rm -f -- "$slow_src"
+            printf 'No slow ops detected\n' > "$slow_out"
             echo "OK  slow_ops_summary.txt"
             record_result "slow_ops_summary.txt" "ok"
         fi
     else
-        echo "Comando ceph health detail non riuscito (timeout ${CMD_TIMEOUT}s)" > "$OUT_DIR/slow_ops_summary.txt"
+        rm -f -- "$slow_src"
+        printf 'Comando ceph health detail non riuscito (timeout %ss)\n' "$CMD_TIMEOUT" > "$slow_out"
         echo "WARN slow_ops_summary.txt (ceph health detail fallito)"
         record_result "slow_ops_summary.txt" "warn"
     fi
@@ -855,6 +897,14 @@ if [[ "$MODE" == "online" ]]; then
 
     sanitize_auth_file
     write_manifest
+
+    # Pubblicazione atomica dello snapshot: la directory nascosta diventa
+    # visibile solo ora, completa di manifest e file redatti.
+    if [[ -n "$STAGING_DIR" ]]; then
+        mv -T -- "$STAGING_DIR" "$FINAL_OUT_DIR"
+        PUBLISHED=1
+        OUT_DIR="$FINAL_OUT_DIR"
+    fi
 
     echo "=================================================="
     echo "Raccolta completata: $OUT_DIR"

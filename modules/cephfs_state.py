@@ -5,24 +5,10 @@ utilizzati. Fornisce il contesto runtime alle correlazioni MDS/CSI senza
 modificare i moduli piu' specifici.
 """
 
-from ._common import as_dict, as_list, as_number
+from ._common import as_dict, as_list, as_number, cephfs_filesystems
 
 ACTIVE = "active"
 STANDBY = "standby"
-
-
-def _filesystems(data, key):
-    raw = data.get(key)
-    if isinstance(raw, dict):
-        for nested_key in ("fsmap", "filesystems", "fs_map"):
-            nested = raw.get(nested_key)
-            if isinstance(nested, dict):
-                found = as_list(nested.get("filesystems"), ("filesystems",))
-                if found:
-                    return [fs for fs in found if isinstance(fs, dict)]
-            elif isinstance(nested, list):
-                return [fs for fs in nested if isinstance(fs, dict)]
-    return [fs for fs in as_list(raw) if isinstance(fs, dict)]
 
 
 def _ranks(filesystem):
@@ -49,8 +35,8 @@ def analyze(data):
         "suggestions": [],
     }
 
-    filesystems = _filesystems(data, "fs_status")
-    dumps = _filesystems(data, "fs_dump")
+    filesystems = cephfs_filesystems(data.get("fs_status"))
+    dumps = cephfs_filesystems(data.get("fs_dump"))
     mds_dump = as_dict(data.get("mds_dump"))
 
     if not filesystems and not dumps and not mds_dump:

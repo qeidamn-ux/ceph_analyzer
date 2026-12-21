@@ -24,6 +24,7 @@ Keys correspond to JSON files collected by `collect.sh` (e.g.,
     "risk": 0,  # integer 0-100
     "messages": [],  # list of str, human-readable findings
     "suggestions": [],  # list of str, remediation steps
+    "signals": {},  # optional structured findings consumed by core/facts.py
 }
 ```
 

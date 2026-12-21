@@ -12,9 +12,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-# Path assoluto: lo script deve funzionare anche se lanciato da un'altra CWD
-SCRIPT_DIR = Path(__file__).resolve().parent
-HISTORY_DIR = str(SCRIPT_DIR / "data" / "history")
+from core.paths import default_export_file, default_history_dir
+
+# Default risolto in base al layout (checkout sorgente, CWD o
+# CEPH_ANALYZER_DATA_ROOT); --history-dir lo sovrascrive.
+HISTORY_DIR = default_history_dir()
 
 # Coerente con modules/mds_lock_deadlock.py: sotto questa soglia una richiesta
 # bloccata e' normale contesa transitoria, non un deadlock da segnalare.
@@ -360,7 +362,7 @@ def incident_trend(snapshots: list[str], limit: int = 20):
 
     if not rows:
         print(" Nessun dato incidente estratto")
-        return
+        return 1
 
     # Tutti i daemon MDS visti in almeno uno snapshot, per colonne stabili
     all_daemons = sorted({d for r in rows for d in r["mds_trim_segments"]})
@@ -719,10 +721,13 @@ def compare_snapshots(snapshots: list[str], limit: int = 10):
 # ------------------------------------------------------------------------------
 # EXPORT CSV
 # ------------------------------------------------------------------------------
-def export_csv(snapshots: list[str], output_file: str = str(SCRIPT_DIR / "history_metrics.csv")):
+def export_csv(snapshots: list[str], output_file: str = None):
     """Esporta metriche in CSV per analisi esterna"""
 
     import csv
+
+    if output_file is None:
+        output_file = default_export_file()
 
     metrics_list = []
     for ts in snapshots:
@@ -737,14 +742,18 @@ def export_csv(snapshots: list[str], output_file: str = str(SCRIPT_DIR / "histor
         return 1
 
     # Scrivi CSV
-    with open(output_file, "w", newline="") as f:
-        # Usa le chiavi del primo elemento come header
-        fieldnames = metrics_list[0].keys()
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+    try:
+        with open(output_file, "w", newline="", encoding="utf-8") as f:
+            # Usa le chiavi del primo elemento come header
+            fieldnames = metrics_list[0].keys()
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
 
-        writer.writeheader()
-        for m in metrics_list:
-            writer.writerow(m)
+            writer.writeheader()
+            for m in metrics_list:
+                writer.writerow(m)
+    except OSError as error:
+        print(f"ERRORE: impossibile scrivere {output_file}: {error}", file=sys.stderr)
+        return 1
 
     print(f"✓ Metriche esportate in: {output_file}")
     return 0
@@ -820,16 +829,16 @@ def osd_status_report(snapshot_ts: str = None, warn: float = 80.0, crit: float =
 # ------------------------------------------------------------------------------
 # MAIN
 # ------------------------------------------------------------------------------
-def _parse_number(value, cast, label):
+def _parse_number(parser, value, cast, label):
     """Evita traceback su argomenti CLI non numerici."""
     try:
         return cast(value)
     except (TypeError, ValueError):
-        print(f"ERRORE: {label} deve essere un numero, ricevuto: {value!r}")
-        sys.exit(2)
+        parser.error(f"{label} deve essere un numero, ricevuto: {value!r}")
 
 
 def build_parser():
+    history_default = default_history_dir()
     parser = argparse.ArgumentParser(
         description="Analisi storico Ceph - trend temporali e incident tracking",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -842,7 +851,7 @@ def build_parser():
             "\n"
             "Codici di uscita:\n"
             "  0  comando completato\n"
-            "  1  nessuno snapshot disponibile\n"
+            "  1  nessuno snapshot/dato disponibile o errore di esportazione\n"
             "  2  argomenti non validi\n"
         ),
     )
@@ -858,7 +867,7 @@ def build_parser():
         "--history-dir",
         metavar="PATH",
         default=None,
-        help="directory degli snapshot storici (default: data/history)",
+        help=f"directory degli snapshot storici (default: {history_default})",
     )
     commands = parser.add_mutually_exclusive_group()
     commands.add_argument(
@@ -912,8 +921,8 @@ def main(argv=None):
         if len(parts) > 3:
             parser.error("--osd-status accetta al massimo: timestamp warn crit")
         snapshot_ts = parts[0] if parts else None
-        warn = _parse_number(parts[1], float, "soglia warn") if len(parts) > 1 else 80.0
-        crit = _parse_number(parts[2], float, "soglia critical") if len(parts) > 2 else 90.0
+        warn = _parse_number(parser, parts[1], float, "soglia warn") if len(parts) > 1 else 80.0
+        crit = _parse_number(parser, parts[2], float, "soglia critical") if len(parts) > 2 else 90.0
         return osd_status_report(snapshot_ts, warn, crit)
 
     return compare_snapshots(snapshots, limit=args.count if args.count else 10)

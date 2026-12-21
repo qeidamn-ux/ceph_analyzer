@@ -93,6 +93,60 @@ def device_classes(value):
     return result
 
 
+def cephfs_filesystems(value):
+    """Lista dei filesystem CephFS da fs status / fs dump.
+
+    Accetta i formati osservati tra Reef e Squid: lista diretta,
+    {'filesystems': [...]} e {'fsmap': {'filesystems': [...]}}.
+    """
+    if isinstance(value, list):
+        return [fs for fs in value if isinstance(fs, dict)]
+    if not isinstance(value, dict):
+        return []
+    for key in ("fsmap", "filesystems", "fs_map"):
+        nested = value.get(key)
+        if isinstance(nested, dict):
+            found = as_list(nested.get("filesystems"), ("filesystems",))
+            if found:
+                return [fs for fs in found if isinstance(fs, dict)]
+        elif isinstance(nested, list):
+            return [fs for fs in nested if isinstance(fs, dict)]
+    return []
+
+
+def osd_host_map(data):
+    """Mappa {id_osd: host} da osd_tree e osd_metadata.
+
+    Le due fonti sono complementari: osd_tree contiene la topologia
+    aggiornata, osd_metadata i metadati per OSD raccolti dal collector.
+    """
+    data = as_dict(data)
+    result = {}
+    tree = data.get("osd_tree")
+    nodes = as_list(as_dict(tree).get("nodes"), ("nodes",)) if isinstance(tree, dict) else as_list(tree)
+    for node in nodes:
+        if not isinstance(node, dict) or str(node.get("type", "")).lower() != "host":
+            continue
+        host = node.get("name")
+        if not host:
+            continue
+        for child in as_list(node.get("children"), ("children", "items", "osds")):
+            if isinstance(child, bool) or child is None:
+                continue
+            result[str(child)] = str(host)
+
+    raw = data.get("osd_metadata")
+    if isinstance(raw, dict):
+        raw = as_list(raw.get("osd_metadata"), ("osds", "nodes", "metadata"))
+    for entry in as_list(raw):
+        if not isinstance(entry, dict) or entry.get("id") is None:
+            continue
+        host = entry.get("host", entry.get("hostname"))
+        if host:
+            result.setdefault(str(entry["id"]), str(host))
+    return result
+
+
 def data_hosts(data):
     """Host che portano dati o quorum: bucket host con OSD + host dei MON.
 

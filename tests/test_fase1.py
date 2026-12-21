@@ -111,6 +111,7 @@ def test_hardware_isolated_outlier_is_r1():
     result = hardware.analyze(values)
 
     assert result["risk"] == 35
+    assert result["signals"]["outlier_osds"] == ["4"]
     joined = " ".join(result["messages"])
     assert "OUTLIER ISOLATO (R1)" in joined
     assert "device info" in " ".join(result["suggestions"])
@@ -129,6 +130,31 @@ def test_hardware_shared_slow_disks_are_r2():
     joined = " ".join(result["messages"])
     assert "bottleneck condiviso (R2)" in joined
     assert "non sostituire" in " ".join(result["suggestions"])
+
+
+def test_hardware_missing_host_metadata_does_not_claim_shared_bottleneck():
+    values = data(
+        osd_perf=_perf_with_slow([3, 4]),
+        device_class={"nodes": [{"name": f"osd.{i}", "class": "ssd"} for i in range(5)]},
+    )
+
+    result = hardware.analyze(values)
+
+    assert result["risk"] == 70
+    assert "bottleneck condiviso (R2)" not in " ".join(result["messages"])
+
+
+def test_hardware_shared_host_from_osd_tree_is_r2():
+    values = data(
+        osd_perf=_perf_with_slow([3, 4]),
+        device_class={"nodes": [{"name": f"osd.{i}", "class": "ssd"} for i in range(5)]},
+        osd_tree={"nodes": [{"id": -2, "type": "host", "name": "srv-1", "children": [3, 4]}]},
+    )
+
+    result = hardware.analyze(values)
+
+    assert result["risk"] == 100
+    assert "bottleneck condiviso (R2)" in " ".join(result["messages"])
 
 
 # ---------------------------------------------------------------- RECOVERY

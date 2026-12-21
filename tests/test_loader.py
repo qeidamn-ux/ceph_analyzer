@@ -67,3 +67,48 @@ def test_history_without_symlink_keeps_all_timestamp_dirs(tmp_path):
     snapshots = DataLoader(str(tmp_path / "data" / "latest_run")).load_history_cache_status(str(history))
 
     assert len(snapshots) == 2
+
+
+def test_history_excludes_loader_current_even_with_stale_latest_symlink(tmp_path):
+    history = tmp_path / "data" / "history"
+    old = write_snapshot(
+        history / "20260813_100000",
+        {
+            "mds_cache_status_by_daemon": {"mds-a": {"pool": {"items": 10}}},
+            "status": {"health": {"status": "HEALTH_OK"}},
+        },
+    )
+    current = write_snapshot(
+        history / "20260813_110000",
+        {
+            "mds_cache_status_by_daemon": {"mds-a": {"pool": {"items": 20}}},
+            "status": {"health": {"status": "HEALTH_WARN"}},
+        },
+    )
+    latest = tmp_path / "data" / "latest_run"
+    latest.symlink_to(old, target_is_directory=True)
+    loader = DataLoader(str(current))
+
+    snapshots = loader.load_history_cache_status(str(history))
+    context = loader.load_history_context(str(history))
+
+    assert len(snapshots) == 1
+    assert snapshots[0]["cache_status"]["mds-a"]["pool"]["items"] == 10
+    assert [item["timestamp"] for item in context] == ["20260813_100000"]
+    assert context[0]["status"]["health"]["status"] == "HEALTH_OK"
+
+
+def test_history_with_external_latest_run_keeps_all_history_snapshots(tmp_path):
+    history = tmp_path / "data" / "history"
+    write_snapshot(history / "20260813_100000", {"mds_cache_status_by_daemon": {"mds-a": {"pool": {"items": 10}}}})
+    write_snapshot(history / "20260813_110000", {"mds_cache_status_by_daemon": {"mds-a": {"pool": {"items": 20}}}})
+    external = write_snapshot(
+        tmp_path / "other" / "20260813_120000",
+        {"mds_cache_status_by_daemon": {"mds-a": {"pool": {"items": 30}}}},
+    )
+    latest = tmp_path / "data" / "latest_run"
+    latest.symlink_to(external, target_is_directory=True)
+    loader = DataLoader(str(latest))
+
+    assert len(loader.load_history_cache_status(str(history))) == 2
+    assert len(loader.load_history_context(str(history))) == 2

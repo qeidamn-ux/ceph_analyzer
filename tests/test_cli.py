@@ -1,5 +1,4 @@
 import json
-import os
 
 from conftest import app_copy, data, run_python, write_snapshot
 
@@ -96,6 +95,7 @@ def test_analyze_custom_history_dir_is_used(tmp_path):
     assert payload["history_snapshots"] == 2
     trend = next(m for m in payload["modules"] if m["name"] == "MDS CACHE TREND")
     assert any("crescita monotona su 3 raccolte" in m for m in trend["messages"])
+    assert trend["signals"] == {"cache_growing": ["mds-a"]}
 
 
 def test_analyze_fail_under_returns_dedicated_exit_code(tmp_path):
@@ -124,20 +124,74 @@ def test_analyze_missing_data_dir_is_usage_error(tmp_path):
     assert "directory dello snapshot non trovata" in proc.stderr
 
 
-def test_analyze_module_exception_changes_exit_code(monkeypatch, capsys):
+def test_analyze_module_exception_changes_exit_code(monkeypatch, capsys, tmp_path):
     def boom(values):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(analyze.health, "analyze", boom)
 
-    # Snapshot esplicito: data/latest_run non esiste in un checkout pulito
-    # (e' in .gitignore), quindi il test passava solo sulla macchina di sviluppo.
-    sample = os.path.join(os.path.dirname(os.path.abspath(analyze.__file__)), "data", "sample")
-    exit_code = analyze.main(["--json", "--data-dir", sample, "--no-history"])
+    # Snapshot sintetico in tmp_path: data/sample non e' tracciato in git
+    # (contiene campioni reali) e non esiste in un checkout pulito.
+    sample = tmp_path / "sample"
+    write_snapshot(sample, data())
+    exit_code = analyze.main(["--json", "--data-dir", str(sample), "--no-history"])
 
     assert exit_code == 3
     payload = json.loads(capsys.readouterr().out)
     assert payload["modules"][0]["error"] is True
+
+
+def test_analyze_pip_install_without_collect_uses_cwd_data(tmp_path):
+    app = app_copy(tmp_path)
+    (app / "collect.sh").unlink()
+    workdir = tmp_path / "work"
+    snapshot = workdir / "data" / "latest_run"
+    write_snapshot(snapshot, data(status={"health": {"status": "HEALTH_OK"}}))
+
+    proc = run_python(app / "analyze.py", workdir, "--json", "--no-history", tmp_path=tmp_path)
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["data_dir"] == str(snapshot)
+    assert isinstance(payload["score"], int)
+
+
+def test_analyze_data_root_env_override_wins(tmp_path):
+    app = app_copy(tmp_path)
+    (app / "collect.sh").unlink()
+    custom = tmp_path / "custom"
+    snapshot = custom / "latest_run"
+    write_snapshot(snapshot, data(status={"health": {"status": "HEALTH_OK"}}))
+
+    proc = run_python(
+        app / "analyze.py",
+        tmp_path,
+        "--json",
+        "--no-history",
+        tmp_path=tmp_path,
+        env_overrides={"CEPH_ANALYZER_DATA_ROOT": str(custom)},
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads(proc.stdout)
+    assert payload["data_dir"] == str(snapshot)
+
+    history_proc = run_python(
+        app / "history_analyze.py",
+        tmp_path,
+        tmp_path=tmp_path,
+        env_overrides={"CEPH_ANALYZER_DATA_ROOT": str(custom)},
+    )
+    assert history_proc.returncode == 2
+    assert str(custom / "history") in history_proc.stderr
+
+
+def test_analyze_help_lists_exit_codes(tmp_path):
+    app = app_copy(tmp_path)
+    proc = run_python(app / "analyze.py", app, "--help", tmp_path=tmp_path)
+    assert proc.returncode == 0
+    assert "regola di correlazione" in proc.stdout
+    assert "4  score" in proc.stdout
 
 
 def test_history_help_lists_all_commands(tmp_path):
@@ -178,6 +232,24 @@ def test_history_invalid_limit_is_usage_error(tmp_path):
 
     assert proc.returncode == 2
     assert "positivo" in proc.stderr
+
+
+def test_history_osd_status_invalid_threshold_is_usage_error(tmp_path):
+    app = app_copy(tmp_path)
+    write_snapshot(app / "data" / "history" / "20260813_100000", data())
+
+    proc = run_python(
+        app / "history_analyze.py",
+        app,
+        "--osd-status",
+        "20260813_100000",
+        "abc",
+        tmp_path=tmp_path,
+    )
+
+    assert proc.returncode == 2
+    assert "Traceback" not in proc.stderr
+    assert "soglia warn" in proc.stderr
 
 
 def test_history_osd_status_keeps_legacy_syntax(tmp_path):

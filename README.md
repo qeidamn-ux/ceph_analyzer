@@ -268,7 +268,7 @@ with CephFS enabled. No real cluster data is included.
 |------|---------|
 | 0 | Report produced successfully |
 | 2 | Invalid arguments |
-| 3 | At least one module raised an exception |
+| 3 | At least one module or correlation rule raised an exception |
 | 4 | Score below `--fail-under` threshold |
 
 ---

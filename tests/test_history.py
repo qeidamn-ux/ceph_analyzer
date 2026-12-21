@@ -1,5 +1,7 @@
 from conftest import app_copy, data, run_python, write_snapshot
 
+import history_analyze
+
 
 def _write_history(base, timestamp, **overrides):
     values = data(**overrides)
@@ -84,6 +86,45 @@ def test_loader_does_not_include_current_snapshot_when_symlinked_in_app(tmp_path
     assert "cache items in crescita monotona su 3 raccolte" in proc.stdout
     assert "su 4 raccolte" not in proc.stdout
     assert first.exists()
+
+
+def test_incident_trend_without_extractable_rows_returns_error(capsys):
+    assert history_analyze.incident_trend(["not_a_snapshot"]) == 1
+    assert "Nessun dato incidente estratto" in capsys.readouterr().out
+
+
+def test_export_csv_reports_write_error(monkeypatch, tmp_path, capsys):
+    history = tmp_path / "history"
+    _write_history(history, "20260813_100000")
+    monkeypatch.setattr(history_analyze, "HISTORY_DIR", str(history))
+
+    # La directory di destinazione esiste ma non e' un file scrivibile.
+    assert history_analyze.export_csv(["20260813_100000"], str(history)) == 1
+    assert "impossibile scrivere" in capsys.readouterr().err
+
+
+def test_export_csv_defaults_to_current_working_directory(monkeypatch, tmp_path, capsys):
+    history = tmp_path / "history"
+    _write_history(history, "20260813_100000")
+    monkeypatch.setattr(history_analyze, "HISTORY_DIR", str(history))
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    monkeypatch.chdir(workdir)
+
+    assert history_analyze.export_csv(["20260813_100000"]) == 0
+
+    csv_path = workdir / "history_metrics.csv"
+    assert csv_path.is_file()
+    assert "timestamp" in csv_path.read_text(encoding="utf-8")
+
+
+def test_history_cli_incident_without_history_data_returns_1(tmp_path):
+    app = app_copy(tmp_path)
+
+    proc = run_python(app / "history_analyze.py", app, "--incident", "5", tmp_path=tmp_path)
+
+    assert proc.returncode == 1
+    assert "Nessuno snapshot" in proc.stdout
 
 
 def test_analyze_survives_empty_latest_run(tmp_path):

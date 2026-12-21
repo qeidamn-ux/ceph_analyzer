@@ -65,6 +65,7 @@ def analyze(data):
         "risk": 0,
         "messages": [],
         "suggestions": [],
+        "signals": {"alert_osds": [], "outlier_osds": []},
     }
 
     health_detail_raw = data.get("health_detail", {})
@@ -116,6 +117,7 @@ def analyze(data):
             "per capire se e' un disco isolato o un problema piu' ampio."
         )
         result["suggestions"].append("Verificare manualmente: ceph osd perf")
+        result["signals"]["alert_osds"] = [str(osd_id) for osd_id in flagged_osds]
         for osd_id in flagged_osds:
             result["suggestions"].append(
                 f"osd.{osd_id} indicato nell'alert — ceph tell osd.{osd_id} perf dump bluestore"
@@ -169,6 +171,7 @@ def analyze(data):
                 "'ceph health detail' per vedere se BLUESTORE_SLOW_OP_ALERT persiste"
             )
 
+    outlier_osds = []
     for osd_id in flagged_osds:
         v = lat_by_osd.get(osd_id)
         if v is None:
@@ -193,6 +196,8 @@ def analyze(data):
             severity = 90 if max(commit_ms, apply_ms) > LATENCY_CRITICAL_MS else 70
             result["risk"] = max(result["risk"], severity)
 
+            if is_netto:
+                outlier_osds.append(str(osd_id))
             qualifica = (
                 "OUTLIER ISOLATO rispetto al resto del cluster (probabile disco specifico in degrado)"
                 if is_netto
@@ -254,5 +259,7 @@ def analyze(data):
                 f"solo che la media torni bassa)"
             )
 
+    result["signals"]["alert_osds"] = sorted({str(osd_id) for osd_id in flagged_osds}, key=int)
+    result["signals"]["outlier_osds"] = outlier_osds
     result["risk"] = min(result["risk"], 100)
     return result

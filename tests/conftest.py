@@ -184,9 +184,11 @@ def app_copy(tmp_path):
     return destination
 
 
-def run_python(script, cwd, *args, tmp_path=None):
+def run_python(script, cwd, *args, tmp_path=None, env_overrides=None):
     """Esegue uno script Python con bytecode fuori dal repo."""
     env = os.environ.copy()
+    if env_overrides:
+        env.update(env_overrides)
     cache = tmp_path or cwd
     env["PYTHONPYCACHEPREFIX"] = str(Path(cache) / ".pycache_test")
     return subprocess.run(

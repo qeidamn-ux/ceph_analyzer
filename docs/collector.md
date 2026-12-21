@@ -28,9 +28,13 @@ for offline analysis.
 ./collect.sh
 ```
 
-Runs all commands, writes JSON to `data/history/<YYYYMMDD_HHMMSS>/`,
-updates `data/latest_run` symlink, packages as tar.gz, and transfers
-via SCP.
+Runs all commands, writes JSON to a hidden staging directory under
+`data/history/`, validates each JSON output, removes empty/invalid files,
+writes the manifest, and atomically publishes the snapshot as
+`data/history/<YYYYMMDD_HHMMSS>/`. It then updates the `data/latest_run`
+symlink, packages as tar.gz with an atomic `.sha256` sidecar, and transfers
+via SCP. A failed or interrupted run cleans up the staging directory
+without exposing a partial snapshot.
 
 Schedule with cron:
 ```

@@ -1,9 +1,9 @@
 """Normalizzazione dei fatti per il motore di correlazione (Fase 3).
 
 Questo modulo NON emette diagnosi e NON suggerisce azioni: trasforma i raw
-JSON raccolti (e, quando disponibili, i messaggi dei moduli già eseguiti) in
-un dizionario stabile con chiavi esplicite. Le regole in ``correlator.py``
-lavorano solo su questo dizionario.
+JSON raccolti (e, quando disponibili, i segnali strutturati dei moduli già
+eseguiti) in un dizionario stabile con chiavi esplicite. Le regole in
+``correlator.py`` lavorano solo su questo dizionario.
 
 Tutti i parser sono difensivi: un file vuoto, troncato o in un formato
 leggermente diverso tra Reef e Squid non deve far cadere l'intero report.
@@ -11,9 +11,8 @@ leggermente diverso tra Reef e Squid non deve far cadere l'intero report.
 
 import re
 
-from modules._common import split_log_lines
+from modules._common import cephfs_filesystems, osd_host_map, split_log_lines
 
-OSD_RE = re.compile(r"osd\.(\d+)")
 CLIENT_RE = re.compile(r"client\.(\d+)")
 
 ERROR_WORDS = ("error", "failed", "timeout", "refused", "corrupt")
@@ -59,6 +58,29 @@ def as_number(value, default=0):
         except ValueError:
             return default
     return default
+
+
+def _osd_ids(values):
+    result = set()
+    for value in as_list(values):
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and value >= 0:
+            result.add(str(value))
+        elif isinstance(value, str) and value.strip().isdigit():
+            result.add(value.strip())
+    return sorted(result, key=int)
+
+
+def _osd_sort_key(value):
+    text = str(value)
+    return (0, int(text)) if text.isdigit() else (1, text)
+
+
+def _is_latency_jump(old, recent):
+    old = as_number(old)
+    recent = as_number(recent)
+    return old > 0 and recent > old * 3
 
 
 def median(values):
@@ -152,18 +174,6 @@ def _device_classes(data):
             if not str(name).startswith("osd."):
                 continue
             result[str(name)[4:]] = value.get("class", value.get("device_class")) if isinstance(value, dict) else value
-    return result
-
-
-def _host_map(data):
-    result = {}
-    for node in as_list(as_dict(data.get("osd_tree")).get("nodes"), ("nodes",)):
-        if not isinstance(node, dict) or str(node.get("type", "")).lower() != "host":
-            continue
-        host = node.get("name", "host?")
-        for child in as_list(node.get("children"), ("children", "items", "osds")):
-            if not isinstance(child, bool):
-                result[str(child)] = host
     return result
 
 
@@ -402,14 +412,28 @@ def _offsets(data):
 def _quorum(data):
     dump = as_dict(data.get("mon_dump"))
     mons = [m for m in as_list(dump.get("mons"), ("mons",)) if isinstance(m, dict)]
-    quorum = {q for q in as_list(dump.get("quorum")) if isinstance(q, int) and not isinstance(q, bool)}
+    dump_has_quorum = isinstance(dump.get("quorum"), list)
+    dump_quorum = (
+        {q for q in as_list(dump.get("quorum")) if isinstance(q, int) and not isinstance(q, bool)}
+        if dump_has_quorum
+        else set()
+    )
 
     status = as_dict(data.get("quorum_status"))
     monmap = as_dict(status.get("monmap"))
     status_mons = [m for m in as_list(monmap.get("mons"), ("mons",)) if isinstance(m, dict)]
-    status_quorum = {q for q in as_list(status.get("quorum")) if isinstance(q, int) and not isinstance(q, bool)}
-    if status_quorum:
-        quorum, mons = status_quorum, status_mons or mons
+    status_has_quorum = isinstance(status.get("quorum"), list)
+    status_quorum = (
+        {q for q in as_list(status.get("quorum")) if isinstance(q, int) and not isinstance(q, bool)}
+        if status_has_quorum
+        else set()
+    )
+    if status_has_quorum:
+        quorum = status_quorum
+        if status_mons:
+            mons = status_mons
+    else:
+        quorum = dump_quorum
 
     total = len(mons)
     required = total // 2 + 1 if total else 0
@@ -418,10 +442,7 @@ def _quorum(data):
         "total": total,
         "quorum_ok": bool(required) and len(quorum) >= required,
         "mismatch": bool(
-            status_quorum
-            and quorum
-            and status_quorum
-            != {q for q in as_list(dump.get("quorum")) if isinstance(q, int) and not isinstance(q, bool)}
+            dump_has_quorum and status_has_quorum and dump_quorum != status_quorum
         ),
     }
 
@@ -580,7 +601,7 @@ def _cache_started_at(data):
     return result
 
 
-def _cephfs(data, events, module_messages):
+def _cephfs(data, events, module_signals):
     blocked = []
     old_blocked = []
     for _daemon, dump in sorted(as_dict(data.get("mds_blocked_ops_by_daemon")).items(), key=lambda item: str(item[0])):
@@ -616,18 +637,13 @@ def _cephfs(data, events, module_messages):
             auth_missing.append(entity)
 
     clients = 0
+    clients_known = False
     for source in (data.get("fs_status"), data.get("fs_dump")):
-        raw = as_dict(source)
-        for fs in as_list(raw.get("fsmap"), ("fsmap",)) or as_list(raw.get("filesystems"), ("filesystems",)):
-            if not isinstance(fs, dict):
-                continue
+        for fs in cephfs_filesystems(source):
+            if "clients" in fs or "num_clients" in fs:
+                clients_known = True
             clients += len(as_list(fs.get("clients"), ("clients",)))
             clients += int(as_number(fs.get("num_clients")))
-    if not clients and isinstance(data.get("fs_status"), list):
-        for fs in data["fs_status"]:
-            if isinstance(fs, dict):
-                clients += len(as_list(fs.get("clients"), ("clients",)))
-                clients += int(as_number(fs.get("num_clients")))
 
     perf = as_dict(data.get("mds_perf_dump_by_daemon"))
     trim_stalled = False
@@ -635,22 +651,17 @@ def _cephfs(data, events, module_messages):
         log = as_dict(as_dict(dump).get("mds_log"))
         evadd = as_number(log.get("evadd"))
         evtrm = as_number(log.get("evtrm"))
-        if evadd > 0 and evtrm == 0:
+        if evadd > 0 and (evtrm == 0 or evtrm / evadd < 0.7):
             trim_stalled = True
-    if any(
-        "nessun trim osservato" in m or "trim ratio cumulativo basso" in m
-        for m in module_messages.get("MDS REPLAY LAG", [])
-    ):
-        trim_stalled = True
 
-    growing = []
-    trend_messages = module_messages.get("MDS CACHE TREND", [])
-    for message in trend_messages:
-        if "crescita monotona" not in message:
-            continue
-        daemon = message.strip("[] ").split("]")[0]
-        if daemon:
-            growing.append(daemon)
+    trend_signals = as_dict(module_signals.get("MDS CACHE TREND"))
+    growing = sorted(
+        {
+            value
+            for value in as_list(trend_signals.get("cache_growing"))
+            if isinstance(value, str) and value
+        }
+    )
 
     mds_restarts = [line for line in events["log_restarts"] if "mds" in line.lower()]
     for pod in as_list(as_dict(data.get("mds_pods_k8s")).get("items"), ("items",)):
@@ -669,6 +680,7 @@ def _cephfs(data, events, module_messages):
         "blocked_reqids": blocked,
         "old_blocked_reqids": old_blocked,
         "session_ids": sessions,
+        "clients_known": clients_known,
         "csi_sessions_missing": bool(clients and not as_dict(data.get("mds_session_ls_by_daemon"))),
         "auth_cap_missing": auth_missing,
         "mds_restarts": mds_restarts,
@@ -736,6 +748,7 @@ def _module_index(module_results):
             "risk": module.get("risk", 0),
             "messages": [str(m) for m in as_list(module.get("messages"))],
             "suggestions": [str(s) for s in as_list(module.get("suggestions"))],
+            "signals": as_dict(module.get("signals")),
         }
     return index
 
@@ -750,20 +763,19 @@ def build_facts(data, module_results=None, history=None):
     data = as_dict(data)
     modules = _module_index(module_results)
     messages = {name: value["messages"] for name, value in modules.items()}
+    signals = {name: value["signals"] for name, value in modules.items()}
     manifest = as_dict(data.get("manifest"))
 
     latency = _latencies(data.get("osd_perf"))
     second = _latencies(data.get("osd_perf_sample2"))
     median_ms = median(list(latency.values()))
     slow = sorted(oid for oid, value in latency.items() if value > SLOW_MS)
-    for message in messages.get("BLUESTORE SLOW OPS", []):
-        slow.extend(OSD_RE.findall(message))
-    slow = sorted(set(slow), key=lambda x: int(x) if x.isdigit() else x)
+    bluestore_signals = as_dict(signals.get("BLUESTORE SLOW OPS"))
+    slow.extend(_osd_ids(bluestore_signals.get("alert_osds")))
+    slow = sorted(set(slow), key=_osd_sort_key)
 
-    outliers = set()
-    for message in messages.get("BLUESTORE SLOW OPS", []) + messages.get("HARDWARE / DEVICE CLASS", []):
-        if "OUTLIER ISOLATO" in message or "OUTLIER" in message:
-            outliers.update(OSD_RE.findall(message))
+    outliers = set(_osd_ids(bluestore_signals.get("outlier_osds")))
+    outliers.update(_osd_ids(as_dict(signals.get("HARDWARE / DEVICE CLASS")).get("outlier_osds")))
     if not outliers and median_ms > 0:
         outliers = {oid for oid, value in latency.items() if value > median_ms * 5}
     worsening = sorted(oid for oid, value in second.items() if oid in latency and value > latency[oid])
@@ -773,9 +785,8 @@ def build_facts(data, module_results=None, history=None):
 
     metadata = _metadata(data)
     classes = _device_classes(data)
-    hosts = _host_map(data)
+    hosts = osd_host_map(data)
     for oid, info in metadata.items():
-        hosts.setdefault(oid, info.get("host"))
         if info.get("class"):
             classes.setdefault(oid, info["class"])
     models = {oid: info["model"] for oid, info in metadata.items() if info.get("model")}
@@ -785,28 +796,32 @@ def build_facts(data, module_results=None, history=None):
     majority_model = max(model_counts, key=model_counts.get) if model_counts else None
 
     shared = False
-    for message in messages.get("HARDWARE / DEVICE CLASS", []):
-        if "possibile bottleneck condiviso" in message or "stessa classe/host" in message:
-            shared = True
-    if not shared and len(slow) > 1:
-        host_values = {hosts.get(oid) for oid in slow if hosts.get(oid)}
-        class_values = {classes.get(oid) for oid in slow if classes.get(oid)}
-        shared = len(host_values) <= 1 or len(class_values) <= 1
+    if len(slow) > 1 and all(hosts.get(oid) for oid in slow):
+        shared = len({hosts[oid] for oid in slow}) == 1
 
     clock = _quorum(data)
     events = _events(data)
     pool = _pool_facts(data)
     stuck = _stuck(data)
     orchestrator = _orchestrator(data, manifest)
-    cephfs = _cephfs(data, events, messages)
+    cephfs = _cephfs(data, events, signals)
 
     stat = as_dict(data.get("osd_stat"))
-    latency_jump = bool(second and any(value > latency[oid] * 3 for oid, value in second.items() if oid in latency))
+    latency_jump = bool(
+        second
+        and any(
+            _is_latency_jump(latency[oid], value)
+            for oid, value in second.items()
+            if oid in latency
+        )
+    )
     if not second:
         history_latencies = [point["latency_ms"] for point in _history_context(history)]
         if len(history_latencies) >= 2:
             old, recent = history_latencies[-2], history_latencies[-1]
-            latency_jump = any(recent.get(oid, 0) > old.get(oid, 0) * 3 and recent.get(oid, 0) > 0 for oid in old)
+            latency_jump = any(
+                _is_latency_jump(old.get(oid, 0), recent.get(oid, 0)) for oid in old
+            )
 
     available = {
         key: bool(data.get(key))
@@ -844,6 +859,7 @@ def build_facts(data, module_results=None, history=None):
         )
     }
     available["history"] = bool(history)
+    available["cephfs_clients"] = cephfs["clients_known"]
     # Un file raccolto con successo ma vuoto ('[]': nessun crash, nessun
     # blocked-by, nessun cluster NFS, pg dump_stuck vuoto su cluster sano) e'
     # un dato valido, non un dato mancante. Prima queste regole restavano
@@ -876,7 +892,7 @@ def build_facts(data, module_results=None, history=None):
             "latency_second_ms": second,
             "median_ms": median_ms,
             "slow_osds": slow,
-            "outlier_osds": sorted(outliers, key=lambda x: int(x) if x.isdigit() else x),
+            "outlier_osds": sorted(outliers, key=_osd_sort_key),
             "worsening_outliers": worsening,
             "improving_outliers": improving,
             "latency_jump": latency_jump,

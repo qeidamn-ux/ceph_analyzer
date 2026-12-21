@@ -401,7 +401,7 @@ def test_facts_normalize_synthetic_reef_squid_data():
     assert facts["modules"]["messages"] == {}
 
 
-def test_facts_use_history_and_module_messages_as_evidence():
+def test_facts_use_history_and_module_signals_as_evidence():
     values = data(
         manifest={"health_prev": "HEALTH_OK", "health_now": "HEALTH_WARN"},
         osd_perf={
@@ -415,7 +415,8 @@ def test_facts_use_history_and_module_messages_as_evidence():
     modules = [
         {
             "name": "MDS CACHE TREND",
-            "messages": ["[mds-a] cache items in crescita monotona su 3 raccolte"],
+            "messages": ["messaggio testuale senza struttura"],
+            "signals": {"cache_growing": ["mds-a"]},
         }
     ]
 
@@ -442,6 +443,345 @@ def test_facts_use_history_and_module_messages_as_evidence():
     assert len(facts["capacity"]["history"]) == 2
     assert facts["available"]["history"] is True
     assert facts["osd"]["latency_jump"] is True  # 10ms contro 2ms nello storico
+
+
+def test_facts_ignore_module_message_text_for_signals():
+    values = data(
+        osd_perf={
+            "osdstats": {
+                "osd_perf_infos": [
+                    {"id": 0, "perf_stats": {"commit_latency_ms": 1, "apply_latency_ms": 1}},
+                ]
+            }
+        },
+        mds_perf_dump_by_daemon={
+            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 20}},
+        },
+    )
+    messages_only = [
+        {
+            "name": "BLUESTORE SLOW OPS",
+            "messages": ["OUTLIER ISOLATO osd.0", "osd.0 indicato nell'alert"],
+        },
+        {
+            "name": "HARDWARE / DEVICE CLASS",
+            "messages": ["osd.0 OUTLIER"],
+        },
+        {
+            "name": "MDS CACHE TREND",
+            "messages": ["[mds-a] cache items in crescita monotona su 3 raccolte"],
+        },
+        {
+            "name": "MDS REPLAY LAG",
+            "messages": ["nessun trim osservato"],
+        },
+    ]
+    facts = build_facts(values, messages_only)
+
+    assert facts["osd"]["slow_osds"] == []
+    assert facts["osd"]["outlier_osds"] == []
+    assert facts["cephfs"]["cache_growing"] == []
+    assert facts["cephfs"]["trim_stalled"] is True  # derivato da mds_log evadd/evtrm
+
+
+def test_facts_use_structured_module_signals():
+    values = data(
+        osd_perf={
+            "osdstats": {
+                "osd_perf_infos": [
+                    {"id": 0, "perf_stats": {"commit_latency_ms": 1, "apply_latency_ms": 1}},
+                    {"id": 1, "perf_stats": {"commit_latency_ms": 200, "apply_latency_ms": 100}},
+                ]
+            }
+        },
+        mds_perf_dump_by_daemon={
+            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 80}},
+        },
+    )
+    modules = [
+        {
+            "name": "BLUESTORE SLOW OPS",
+            "signals": {"alert_osds": ["1"], "outlier_osds": ["1"]},
+        },
+        {
+            "name": "HARDWARE / DEVICE CLASS",
+            "signals": {"outlier_osds": ["1"]},
+        },
+        {
+            "name": "MDS CACHE TREND",
+            "signals": {"cache_growing": ["mds-b"]},
+        },
+    ]
+    facts = build_facts(values, modules)
+
+    assert facts["osd"]["slow_osds"] == ["1"]
+    assert facts["osd"]["outlier_osds"] == ["1"]
+    assert facts["cephfs"]["cache_growing"] == ["mds-b"]
+    assert facts["cephfs"]["trim_stalled"] is False
+
+
+def test_facts_trim_stalled_handles_zero_trim_ratio():
+    values = data(
+        mds_perf_dump_by_daemon={
+            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 0}},
+        }
+    )
+    assert build_facts(values)["cephfs"]["trim_stalled"] is True
+
+
+def test_facts_quorum_requires_explicit_nonempty_quorum_and_detects_mismatch():
+    empty_status = build_facts(
+        data(
+            mon_dump={"mons": [{"rank": 0}, {"rank": 1}], "quorum": [0, 1]},
+            quorum_status={"quorum": [], "monmap": {"mons": [{"rank": 0}, {"rank": 1}]}},
+        )
+    )
+    assert empty_status["clock"]["quorum"] == []
+    assert empty_status["clock"]["quorum_ok"] is False
+    assert empty_status["clock"]["quorum_mismatch"] is True
+
+    status_empty_dump_missing = build_facts(
+        data(
+            mon_dump={"mons": [{"rank": 0}, {"rank": 1}, {"rank": 2}]},
+            quorum_status={"quorum": [], "monmap": {"mons": [{"rank": 0}, {"rank": 1}, {"rank": 2}]}},
+        )
+    )
+    assert status_empty_dump_missing["clock"]["quorum_ok"] is False
+    assert status_empty_dump_missing["clock"]["quorum_mismatch"] is False
+
+    only_dump = build_facts(
+        data(mon_dump={"mons": [{"rank": 0}], "quorum": [0]}, quorum_status={})
+    )
+    assert only_dump["clock"]["quorum"] == [0]
+    assert only_dump["clock"]["quorum_ok"] is True
+    assert only_dump["clock"]["quorum_mismatch"] is False
+
+
+def test_quorum_status_empty_is_reported_as_quorum_problem():
+    facts = build_facts(
+        data(
+            time_sync={"time_skew_status": {"mon.a": {"offset": 0.5}}},
+            mon_dump={"mons": [{"rank": 0}, {"rank": 1}], "quorum": [0, 1]},
+            quorum_status={"quorum": [], "monmap": {"mons": [{"rank": 0}, {"rank": 1}]}},
+        )
+    )
+    assert facts["clock"]["quorum_ok"] is False
+    entry = _entry(Correlator(facts).diagnose(), "R7")
+    assert entry["status"] == "matched", entry
+    assert any("incoerente" in item for item in entry["evidence"])
+
+
+def test_latency_jump_ignores_zero_baseline_in_second_sample_and_history():
+    def perf(latency):
+        return {
+            "osdstats": {
+                "osd_perf_infos": [
+                    {
+                        "id": 0,
+                        "perf_stats": {"commit_latency_ms": latency, "apply_latency_ms": 0},
+                    }
+                ]
+            }
+        }
+
+    second_zero = build_facts(data(osd_perf=perf(0), osd_perf_sample2=perf(100)))
+    assert second_zero["osd"]["latency_jump"] is False
+
+    history_zero = [
+        {"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(0)},
+        {"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(100)},
+    ]
+    assert build_facts(data(osd_perf=perf(0)), [], history_zero)["osd"]["latency_jump"] is False
+
+    history_positive = [
+        {"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(2)},
+        {"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(10)},
+    ]
+    assert build_facts(data(osd_perf=perf(2)), [], history_positive)["osd"]["latency_jump"] is True
+
+
+def test_correlator_rule_exception_is_explicit_error():
+    from core.correlator import Rule
+
+    bad_rule = Rule(
+        "R99",
+        "Regola difettosa",
+        "high",
+        0.8,
+        [],
+        lambda facts: 1 / 0,
+        "azione mai usata",
+        "RB-99",
+    )
+    diagnosis = Correlator(_base_facts(), rules=[bad_rule]).diagnose()
+    entry = _entry(diagnosis, "R99")
+
+    assert entry["status"] == "error"
+    assert entry["error"] == "division by zero"
+    assert entry["evidence"] == []
+    assert entry["missing"] == []
+    assert entry["recommended_action"] == ""
+    assert diagnosis["errors"] == ["R99"]
+    assert diagnosis["summary"]["errors"] == 1
+
+
+def test_report_prints_rule_error_without_fake_evidence(capsys):
+    from core.correlator import Rule
+    from core.report import ReportBuilder
+
+    bad_rule = Rule(
+        "R99",
+        "Regola difettosa",
+        "high",
+        0.8,
+        [],
+        lambda facts: 1 / 0,
+        "azione mai usata",
+        "RB-99",
+    )
+    diagnosis = Correlator(_base_facts(), rules=[bad_rule]).diagnose()
+    ReportBuilder([], 0, diagnosis).print_console()
+    output = capsys.readouterr().out
+
+    assert "errori: 1" in output
+    assert "[R99]" in output and "error" in output
+    assert "Errore: division by zero" in output
+    assert "Evidenza:" not in output
+
+
+def test_cli_exits_3_on_correlator_rule_error(tmp_path, monkeypatch, capsys):
+    import analyze
+    from core import correlator
+
+    app = app_copy(tmp_path)
+    snapshot = tmp_path / "snapshot"
+    write_snapshot(snapshot, data())
+
+    bad_rule = correlator.Rule(
+        "R99",
+        "Regola difettosa",
+        "high",
+        0.8,
+        [],
+        lambda facts: 1 / 0,
+        "azione mai usata",
+        "RB-99",
+    )
+    monkeypatch.chdir(app)
+    monkeypatch.setattr(correlator, "RULES", list(correlator.RULES) + [bad_rule])
+
+    exit_code = analyze.main(
+        ["--data-dir", str(snapshot), "--no-history", "--json"]
+    )
+
+    assert exit_code == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["diagnosis"]["errors"] == ["R99"]
+    assert payload["diagnosis"]["summary"]["errors"] == 1
+
+
+def _two_slow_osds():
+    return {
+        "osdstats": {
+            "osd_perf_infos": [
+                {"id": 0, "perf_stats": {"commit_latency_ms": 200, "apply_latency_ms": 0}},
+                {"id": 1, "perf_stats": {"commit_latency_ms": 300, "apply_latency_ms": 0}},
+            ]
+        }
+    }
+
+
+def test_r2_does_not_infer_shared_bottleneck_without_host_metadata():
+    facts = build_facts(data(osd_perf=_two_slow_osds()))
+
+    assert facts["osd"]["slow_osds"] == ["0", "1"]
+    assert facts["osd"]["shared_bottleneck"] is False
+    assert _entry(Correlator(facts).diagnose(), "R2")["status"] == "not_matched"
+
+
+def test_r2_requires_known_shared_host():
+    same_host = {"nodes": [{"id": -2, "type": "host", "name": "srv-1", "children": [0, 1]}]}
+    facts = build_facts(data(osd_perf=_two_slow_osds(), osd_tree=same_host))
+
+    assert facts["osd"]["shared_bottleneck"] is True
+    entry = _entry(Correlator(facts).diagnose(), "R2")
+    assert entry["status"] == "matched", entry
+    assert any("srv-1" in item for item in entry["evidence"])
+
+
+def test_r2_does_not_match_same_device_class_on_different_hosts():
+    values = data(
+        osd_perf=_two_slow_osds(),
+        device_class={"nodes": [{"name": "osd.0", "class": "ssd"}, {"name": "osd.1", "class": "ssd"}]},
+        osd_tree={
+            "nodes": [
+                {"id": -2, "type": "host", "name": "srv-1", "children": [0]},
+                {"id": -3, "type": "host", "name": "srv-2", "children": [1]},
+            ]
+        },
+    )
+    facts = build_facts(values)
+
+    assert facts["osd"]["shared_bottleneck"] is False
+    assert _entry(Correlator(facts).diagnose(), "R2")["status"] == "not_matched"
+
+
+def test_r2_does_not_match_with_partial_host_metadata():
+    facts = build_facts(data(osd_perf=_two_slow_osds(), osd_metadata=[{"id": 0, "host": "srv-1"}]))
+
+    assert facts["osd"]["shared_bottleneck"] is False
+    assert _entry(Correlator(facts).diagnose(), "R2")["status"] == "not_matched"
+
+
+@pytest.mark.parametrize(
+    "fs_status",
+    [
+        [{"name": "cephfs", "clients": ["client.1", "client.2"]}],
+        {"fsmap": {"filesystems": [{"name": "cephfs", "num_clients": 2}]}},
+        {"filesystems": [{"name": "cephfs", "clients": ["client.1"]}]},
+    ],
+)
+def test_r14_matches_from_raw_snapshot_without_session_ls(fs_status):
+    values = data(
+        fs_status=fs_status,
+        auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": {"mon": "allow *", "mds": ""}}]},
+        ceph_log=[{"message": "FailedMount pvc-123 on node"}],
+        manifest={"commands": {"auth.json": "ok", "ceph_log.json": "ok"}},
+    )
+    facts = build_facts(values)
+
+    assert facts["cephfs"]["clients_known"] is True
+    assert facts["cephfs"]["csi_sessions_missing"] is True
+    entry = _entry(Correlator(facts).diagnose(), "R14")
+    assert entry["status"] == "matched", entry
+    assert any("FailedMount" in item for item in entry["evidence"])
+
+
+def test_r14_is_not_matched_when_sessions_are_collected():
+    values = data(
+        fs_status=[{"name": "cephfs", "clients": ["client.1"]}],
+        auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": {"mds": ""}}]},
+        ceph_log=["FailedMount pvc-123 on node"],
+        mds_session_ls_by_daemon={"mds.a": [{"id": 1}]},
+        manifest={"commands": {"auth.json": "ok", "ceph_log.json": "ok"}},
+    )
+    facts = build_facts(values)
+
+    assert facts["cephfs"]["csi_sessions_missing"] is False
+    assert _entry(Correlator(facts).diagnose(), "R14")["status"] == "not_matched"
+
+
+def test_r14_is_insufficient_without_client_availability_data():
+    values = data(
+        auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": {"mds": ""}}]},
+        ceph_log=["FailedMount pvc-123 on node"],
+        manifest={"commands": {"auth.json": "ok", "ceph_log.json": "ok"}},
+    )
+    facts = build_facts(values)
+
+    entry = _entry(Correlator(facts).diagnose(), "R14")
+    assert entry["status"] == "insufficient_data", entry
+    assert "dati non disponibili: cephfs_clients" in entry["missing"]
 
 
 # ---------------------------------------------------------------------- CLI

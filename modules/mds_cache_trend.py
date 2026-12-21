@@ -99,6 +99,7 @@ def analyze(data, history_snapshots=None):
         "risk": 0,
         "messages": [],
         "suggestions": [],
+        "signals": {"cache_growing": []},
     }
 
     current_cache = data.get("mds_cache_status_by_daemon", {})
@@ -210,6 +211,7 @@ def analyze(data, history_snapshots=None):
 
         if is_monotonic_growth and growth_pct > 20:
             result["risk"] = max(result["risk"], 70)
+            result["signals"]["cache_growing"].append(str(daemon))
             result["messages"].append(
                 f"[{daemon}] cache items in crescita monotona su "
                 f"{len(series)} raccolte{restart_note}: "
@@ -241,5 +243,6 @@ def analyze(data, history_snapshots=None):
                 f"attenzione"
             )
 
+    result["signals"]["cache_growing"] = sorted(set(result["signals"]["cache_growing"]))
     result["risk"] = min(result["risk"], 100)
     return result

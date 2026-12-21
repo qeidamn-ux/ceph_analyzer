@@ -208,6 +208,26 @@ def test_bluestore_median_zero_does_not_create_false_outlier():
 
     assert not any("OUTLIER ISOLATO" in m for m in result["messages"])
     assert any("vicino ad altri OSD" in m for m in result["messages"])
+    assert result["signals"] == {"alert_osds": ["1"], "outlier_osds": []}
+
+
+def test_bluestore_signals_expose_named_outlier_osd():
+    values = data(
+        health_detail={"checks": {"BLUESTORE_SLOW_OP_ALERT": {"summary": {"message": "osd.1 slow"}}}},
+        osd_perf={
+            "osdstats": {
+                "osd_perf_infos": [
+                    {"id": 0, "perf_stats": {"commit_latency_ms": 1, "apply_latency_ms": 1}},
+                    {"id": 1, "perf_stats": {"commit_latency_ms": 300, "apply_latency_ms": 100}},
+                    {"id": 2, "perf_stats": {"commit_latency_ms": 1, "apply_latency_ms": 1}},
+                ]
+            }
+        },
+    )
+
+    result = bluestore_slow_ops.analyze(values)
+
+    assert result["signals"] == {"alert_osds": ["1"], "outlier_osds": ["1"]}
 
 
 def test_perf_with_null_stats_does_not_crash():
