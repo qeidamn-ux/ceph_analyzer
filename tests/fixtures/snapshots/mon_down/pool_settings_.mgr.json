@@ -1,0 +1,1 @@
+{"pool":".mgr","pool_id":1,"size":3,"min_size":2,"pg_num":1,"pgp_num":1,"crush_rule":"replicated_rule","hashpspool":true,"nodelete":false,"nopgchange":false,"nosizechange":false,"write_fadvise_dontneed":false,"noscrub":false,"nodeep-scrub":false,"use_gmt_hitset":true,"fast_read":0,"pg_autoscale_mode":"on","pg_num_min":1,"eio":false,"bulk":false,"pg_num_max":32,"pool_name":".mgr"}

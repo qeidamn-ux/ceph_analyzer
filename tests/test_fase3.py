@@ -1,7 +1,7 @@
 """Fase 3: normalizzazione dei fatti e correlazioni R1–R20.
 
-I test usano solo dizionari sintetici: nessun cluster reale, nessuna
-raccolta e nessuno snapshot storico del repository.
+Le regole si provano sui fatti normalizzati; le stesse regole su JSON reali
+sono in test_snapshot_reali.py.
 """
 
 import copy
@@ -40,7 +40,7 @@ def _base_facts():
             "health_now": "HEALTH_OK",
             "sample_interval_seconds": 0,
         },
-        "health": {"status": "HEALTH_OK", "checks": [], "stray_host": False},
+        "health": {"status": "HEALTH_OK", "checks": []},
         "osd": {
             "latency_ms": {"0": 2.0, "1": 3.0},
             "latency_second_ms": {"0": 2.0, "1": 3.0},
@@ -53,7 +53,6 @@ def _base_facts():
             "shared_bottleneck": False,
             "down": 0,
             "out": 0,
-            "nearfull": False,
             "nearfull_osds": [],
             "nearfull_hosts": [],
             "host_by_osd": {"0": "srv1", "1": "srv1"},
@@ -61,7 +60,7 @@ def _base_facts():
             "model_by_osd": {"0": "M1", "1": "M1"},
             "majority_model": "M1",
         },
-        "pg": {"degraded": 0, "inconsistent": 0, "stuck": {}},
+        "pg": {"degraded": 0, "inconsistent": 0, "toofull": 0, "recovering": 0, "stuck": {}},
         "pool": {
             "redundancy": {"ccdfs": {"size": 3, "min_size": 2}},
             "occupancy_pct": {"ccdfs": 30.0},
@@ -72,7 +71,7 @@ def _base_facts():
             "pgp_mismatch": [],
             "recovery_pools": [],
         },
-        "recovery": {"blocked": 0, "active": [], "stalled": False},
+        "recovery": {"blocked": 0, "blocking_osds": [], "active": [], "stalled": False},
         "clock": {
             "max_offset_s": 0.01,
             "quorum_ok": True,
@@ -88,6 +87,7 @@ def _base_facts():
         },
         "mgr": {
             "available": True,
+            "skipped_commands": [],
             "active": "mgr.x",
             "standby": 1,
             "enabled_modules": ["dashboard"],
@@ -102,12 +102,11 @@ def _base_facts():
         },
         "cephfs": {
             "cache_growing": [],
-            "cache_started_at": {},
-            "trim_stalled": False,
+            "trim_stalled": [],
+            "clients": {"ccdfs": 2},
             "blocked_reqids": [],
             "old_blocked_reqids": [],
             "session_ids": [1, 2],
-            "csi_sessions_missing": False,
             "auth_cap_missing": [],
             "mds_restarts": [],
         },
@@ -118,6 +117,7 @@ def _base_facts():
             "pvc_pending": [],
             "failed_mount": [],
             "crashes": 0,
+            "mds_crashes": 0,
         },
         "capacity": {"history": [], "nearfull_pools": [], "recovery_pools": []},
         "modules": {"risk": {}, "messages": {}},
@@ -156,9 +156,7 @@ def _r3(f):
 
 
 def _r4(f):
-    f["recovery"].update({"blocked": 2, "stalled": True})
-    f["pg"]["stuck"] = {"unfound": 1}
-    f["osd"]["nearfull_osds"] = ["osd.1 (91%)"]
+    f["pg"].update({"toofull": 2, "stuck": {"active+remapped+backfill_toofull": 2}})
 
 
 def _r5(f):
@@ -172,7 +170,7 @@ def _r6(f):
 
 
 def _r7(f):
-    f["clock"].update({"max_offset_s": 0.5, "quorum_ok": False, "quorum_mismatch": True})
+    f["clock"].update({"max_offset_s": 0.5, "quorum": [0, 1]})
 
 
 def _r8(f):
@@ -184,7 +182,7 @@ def _r9(f):
 
 
 def _r10(f):
-    f["mgr"].update({"available": False, "disabled_modules": ["nfs", "orch"]})
+    f["mgr"].update({"available": False, "skipped_commands": ["osd_perf.json"]})
 
 
 def _r11(f):
@@ -196,8 +194,7 @@ def _r12(f):
     f["cephfs"].update(
         {
             "cache_growing": ["mds-a"],
-            "cache_started_at": {"rook-ceph-mds-mds-a-abc": "2026-11-30T08:00:00Z"},
-            "trim_stalled": True,
+            "trim_stalled": ["mds-a (400 segmenti, soglia 256)"],
         }
     )
 
@@ -207,22 +204,13 @@ def _r13(f):
 
 
 def _r14(f):
-    f["cephfs"].update(
-        {
-            "csi_sessions_missing": True,
-            "auth_cap_missing": ["client.csi-cephfs"],
-        }
-    )
-    f["events"].update(
-        {
-            "pvc_pending": ["ns/data Pending"],
-            "failed_mount": ["FailedMount for ns/data"],
-        }
-    )
+    f["environment"]["is_rook"] = True
+    f["cephfs"]["auth_cap_missing"] = ["client.csi-cephfs-node"]
+    f["events"]["failed_mount"] = ["ns/pod-1: MountVolume.MountDevice failed: mount error 13"]
 
 
 def _r15(f):
-    f["events"]["crashes"] = 2
+    f["events"].update({"crashes": 2, "mds_crashes": 2})
     f["cephfs"]["mds_restarts"] = ["rook-ceph-mds-a: OOMKilled"]
 
 
@@ -355,7 +343,7 @@ def test_facts_normalize_synthetic_reef_squid_data():
             "osdstats": {
                 "osd_perf_infos": [
                     {"id": 0, "perf_stats": {"commit_latency_ms": 1, "apply_latency_ms": 1}},
-                    {"id": 1, "perf_stats": {"commit_latency_ms": 300, "apply_latency_ms": 100}},
+                    {"id": 1, "perf_stats": {"commit_latency_ms": 300, "apply_latency_ms": 300}},
                 ]
             }
         },
@@ -374,9 +362,10 @@ def test_facts_normalize_synthetic_reef_squid_data():
         },
         pool_autoscale=[
             {
-                "name": "ccdfs",
-                "autoscale_mode": "off",
-                "target_size_bytes": 1000,
+                "pool_name": "ccdfs",
+                "pg_autoscale_mode": "off",
+                "target_bytes": 1000,
+                "logical_used": 2000,
             }
         ],
         manifest={
@@ -390,7 +379,7 @@ def test_facts_normalize_synthetic_reef_squid_data():
 
     assert facts["health"]["status"] == "HEALTH_WARN"
     assert facts["health"]["checks"] == ["BLUESTORE_SLOW_OP_ALERT"]
-    assert facts["osd"]["latency_ms"] == {"0": 2.0, "1": 400.0}
+    assert facts["osd"]["latency_ms"] == {"0": 1, "1": 300}
     assert facts["osd"]["slow_osds"] == ["1"]
     assert facts["osd"]["down"] == 1
     assert facts["pg"]["inconsistent"] == 5
@@ -402,16 +391,6 @@ def test_facts_normalize_synthetic_reef_squid_data():
 
 
 def test_facts_use_history_and_module_signals_as_evidence():
-    values = data(
-        manifest={"health_prev": "HEALTH_OK", "health_now": "HEALTH_WARN"},
-        osd_perf={
-            "osdstats": {
-                "osd_perf_infos": [
-                    {"id": 0, "perf_stats": {"commit_latency_ms": 1, "apply_latency_ms": 1}},
-                ]
-            }
-        },
-    )
     modules = [
         {
             "name": "MDS CACHE TREND",
@@ -432,6 +411,7 @@ def test_facts_use_history_and_module_signals_as_evidence():
             }
         }
 
+    values = data(manifest={"health_prev": "HEALTH_OK", "health_now": "HEALTH_WARN"}, osd_perf=perf(80))
     history = [
         {"occupancy_pct": {"ccdfs": 40.0}, "nearfull_osds": [], "osd_perf": perf(2)},
         {"occupancy_pct": {"ccdfs": 60.0}, "nearfull_osds": [], "osd_perf": perf(10)},
@@ -442,7 +422,7 @@ def test_facts_use_history_and_module_signals_as_evidence():
     assert facts["cephfs"]["cache_growing"] == ["mds-a"]
     assert len(facts["capacity"]["history"]) == 2
     assert facts["available"]["history"] is True
-    assert facts["osd"]["latency_jump"] is True  # 10ms contro 2ms nello storico
+    assert facts["osd"]["latency_jump"] is True  # 80 ms ora contro 10 ms nell'ultimo storico
 
 
 def test_facts_ignore_module_message_text_for_signals():
@@ -455,7 +435,7 @@ def test_facts_ignore_module_message_text_for_signals():
             }
         },
         mds_perf_dump_by_daemon={
-            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 20}},
+            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 20, "seg": 300}},
         },
     )
     messages_only = [
@@ -481,7 +461,7 @@ def test_facts_ignore_module_message_text_for_signals():
     assert facts["osd"]["slow_osds"] == []
     assert facts["osd"]["outlier_osds"] == []
     assert facts["cephfs"]["cache_growing"] == []
-    assert facts["cephfs"]["trim_stalled"] is True  # derivato da mds_log evadd/evtrm
+    assert facts["cephfs"]["trim_stalled"]  # derivato da mds_log.seg, non dal testo
 
 
 def test_facts_use_structured_module_signals():
@@ -495,7 +475,7 @@ def test_facts_use_structured_module_signals():
             }
         },
         mds_perf_dump_by_daemon={
-            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 80}},
+            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 20, "seg": 30}},
         },
     )
     modules = [
@@ -517,16 +497,19 @@ def test_facts_use_structured_module_signals():
     assert facts["osd"]["slow_osds"] == ["1"]
     assert facts["osd"]["outlier_osds"] == ["1"]
     assert facts["cephfs"]["cache_growing"] == ["mds-b"]
-    assert facts["cephfs"]["trim_stalled"] is False
+    assert facts["cephfs"]["trim_stalled"] == []
 
 
-def test_facts_trim_stalled_handles_zero_trim_ratio():
-    values = data(
-        mds_perf_dump_by_daemon={
-            "mds-a": {"mds_log": {"evadd": 100, "evtrm": 0}},
-        }
-    )
-    assert build_facts(values)["cephfs"]["trim_stalled"] is True
+def test_trim_uses_ceph_mds_trim_threshold_not_the_event_ratio():
+    def stalled(seg, config=()):
+        dump = {"mds-a": {"mds_log": {"evadd": 100, "evtrm": 0, "seg": seg}}}
+        return build_facts(data(mds_perf_dump_by_daemon=dump, config_dump=list(config)))["cephfs"]["trim_stalled"]
+
+    # Un MDS appena partito non ha ancora rimosso nulla: e' normale.
+    assert stalled(20) == []
+    assert stalled(256) == []
+    assert len(stalled(257)) == 1
+    assert stalled(257, [{"name": "mds_log_max_segments", "value": "256"}]) == []
 
 
 def test_facts_quorum_requires_explicit_nonempty_quorum_and_detects_mismatch():
@@ -591,11 +574,13 @@ def test_latency_jump_ignores_zero_baseline_in_second_sample_and_history():
     ]
     assert build_facts(data(osd_perf=perf(0)), [], history_zero)["osd"]["latency_jump"] is False
 
-    history_positive = [
-        {"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(2)},
-        {"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(10)},
-    ]
-    assert build_facts(data(osd_perf=perf(2)), [], history_positive)["osd"]["latency_jump"] is True
+    history_positive = [{"occupancy_pct": {}, "nearfull_osds": [], "osd_perf": perf(10)}]
+    assert build_facts(data(osd_perf=perf(80)), [], history_positive)["osd"]["latency_jump"] is True
+    # Il triplo di un valore minimo resta un valore minimo.
+    assert build_facts(data(osd_perf=perf(40)), [], history_positive)["osd"]["latency_jump"] is False
+    # Un salto gia' presente nello storico non riguarda lo snapshot corrente.
+    old_jump = [{"osd_perf": perf(2)}, {"osd_perf": perf(90)}]
+    assert build_facts(data(osd_perf=perf(90)), [], old_jump)["osd"]["latency_jump"] is False
 
 
 def test_every_rule_has_a_documented_runbook():
@@ -739,55 +724,46 @@ def test_r2_does_not_match_with_partial_host_metadata():
     assert _entry(Correlator(facts).diagnose(), "R2")["status"] == "not_matched"
 
 
-@pytest.mark.parametrize(
-    "fs_status",
-    [
-        [{"name": "cephfs", "clients": ["client.1", "client.2"]}],
-        {"fsmap": {"filesystems": [{"name": "cephfs", "num_clients": 2}]}},
-        {"filesystems": [{"name": "cephfs", "clients": ["client.1"]}]},
-    ],
-)
-def test_r14_matches_from_raw_snapshot_without_session_ls(fs_status):
-    values = data(
-        fs_status=fs_status,
-        auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": {"mon": "allow *", "mds": ""}}]},
-        ceph_log=[{"message": "FailedMount pvc-123 on node"}],
-        manifest={"commands": {"auth.json": "ok", "ceph_log.json": "ok"}},
-    )
-    facts = build_facts(values)
+ROOK = {"ceph_command": "kubectl exec -n rook-ceph deploy/rook-ceph-tools -- ceph"}
 
-    assert facts["cephfs"]["clients_known"] is True
-    assert facts["cephfs"]["csi_sessions_missing"] is True
-    entry = _entry(Correlator(facts).diagnose(), "R14")
+
+def _k8s_event(reason, message, name="pod-1"):
+    return {"reason": reason, "message": message, "involvedObject": {"namespace": "app", "name": name}}
+
+
+def _r14_facts(caps, events, manifest=ROOK):
+    commands = {"auth.json": "ok", "events_failedmount_k8s.json": "ok", "events_provisioning_k8s.json": "ok"}
+    return build_facts(
+        data(
+            fs_ls=[{"name": "cephfs"}],
+            auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": caps}]},
+            events_failedmount_k8s={"items": events},
+            events_provisioning_k8s={"items": []},
+            manifest=dict(manifest, commands=dict(commands, **{"fs_ls.json": "ok"})),
+        )
+    )
+
+
+def test_r14_matches_on_failed_cephfs_mount_and_missing_mds_cap():
+    event = _k8s_event(
+        "FailedMount", "MountVolume.MountDevice failed: driver rook-ceph.cephfs.csi.ceph.com mount error 13"
+    )
+    entry = _entry(Correlator(_r14_facts({"mon": "allow r"}, [event])).diagnose(), "R14")
     assert entry["status"] == "matched", entry
-    assert any("FailedMount" in item for item in entry["evidence"])
+    assert any("app/pod-1" in item for item in entry["evidence"])
 
-
-def test_r14_is_not_matched_when_sessions_are_collected():
-    values = data(
-        fs_status=[{"name": "cephfs", "clients": ["client.1"]}],
-        auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": {"mds": ""}}]},
-        ceph_log=["FailedMount pvc-123 on node"],
-        mds_session_ls_by_daemon={"mds.a": [{"id": 1}]},
-        manifest={"commands": {"auth.json": "ok", "ceph_log.json": "ok"}},
-    )
-    facts = build_facts(values)
-
-    assert facts["cephfs"]["csi_sessions_missing"] is False
+    # Con le cap presenti il mount fallisce per un altro motivo.
+    facts = _r14_facts({"mon": "allow r", "mds": "allow *"}, [event])
+    assert _entry(Correlator(facts).diagnose(), "R14")["status"] == "not_matched"
+    # Un volume RBD o un Secret mancante non riguardano CephFS.
+    other = _k8s_event("FailedMount", 'MountVolume.SetUp failed: secret "x" not found')
+    facts = _r14_facts({"mon": "allow r"}, [other])
     assert _entry(Correlator(facts).diagnose(), "R14")["status"] == "not_matched"
 
 
-def test_r14_is_insufficient_without_client_availability_data():
-    values = data(
-        auth={"auth_dump": [{"entity": "client.csi-cephfs-node", "caps": {"mds": ""}}]},
-        ceph_log=["FailedMount pvc-123 on node"],
-        manifest={"commands": {"auth.json": "ok", "ceph_log.json": "ok"}},
-    )
-    facts = build_facts(values)
-
-    entry = _entry(Correlator(facts).diagnose(), "R14")
-    assert entry["status"] == "insufficient_data", entry
-    assert "dati non disponibili: cephfs_clients" in entry["missing"]
+def test_r14_is_not_applicable_outside_kubernetes():
+    facts = _r14_facts({"mon": "allow r"}, [], manifest={"ceph_command": "ceph"})
+    assert _entry(Correlator(facts).diagnose(), "R14")["status"] == "not_applicable"
 
 
 # ---------------------------------------------------------------------- CLI

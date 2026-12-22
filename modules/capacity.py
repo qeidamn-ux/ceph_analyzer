@@ -1,11 +1,10 @@
 """Capacita' per pool, autoscale e tasso di recovery.
 
-Consuma file gia' raccolti da collect.sh ma non ancora analizzati:
-df_detail.json, pool_autoscale.json, pool_stats.json. Non emette azioni
+Consuma df_detail.json, pool_autoscale.json, pool_stats.json. Non emette azioni
 automatiche: segnala solo lo stato e le correlazioni con la recovery.
 """
 
-from ._common import as_dict, as_list, as_number, used_percent
+from ._common import as_dict, as_list, as_number, autoscale_settings, recovering_pools, used_percent
 
 NEARFULL = 80
 FULL = 90
@@ -63,11 +62,7 @@ def analyze(data):
         result["messages"].append("Dati di capacita' per pool non disponibili (df_detail.json assente o vuoto)")
         return result
 
-    autoscale = {}
-    for entry in as_list(data.get("pool_autoscale"), ("pools", "entries")):
-        if not isinstance(entry, dict):
-            continue
-        autoscale[_pool_name(entry)] = entry
+    autoscale = autoscale_settings(data.get("pool_autoscale"))
 
     nearfull = []
     for pool in pools:
@@ -89,27 +84,18 @@ def analyze(data):
             result["messages"].append(f"Pool '{name}': nearfull (>={NEARFULL}%)")
             result["suggestions"].append(f"Pianificare l'espansione di {name}")
 
-        settings = autoscale.get(name, {})
-        target = settings.get("target_size_bytes", settings.get("target_size"))
-        mode = settings.get("autoscale_mode", settings.get("mode"))
-        used = as_dict(pool.get("stats")).get("bytes_used")
-        if target is not None and used is not None:
-            limit = as_number(target)
-            if limit and as_number(used) > limit * 1.2:
-                result["risk"] += 15
-                result["messages"].append(f"Pool '{name}': utilizzo oltre il target di autoscale")
-        if isinstance(mode, str) and mode.lower() == "off" and target is not None:
-            result["messages"].append(f"Pool '{name}': target impostato ma autoscaler disattivato (sizing manuale)")
+        settings = autoscale.get(name)
+        if settings and settings["target"]:
+            # target_size_bytes serve all'autoscaler per calcolare i PG: non e'
+            # una quota. Superarlo significa PG dimensionati su un dato vecchio.
+            if settings["used"] > settings["target"] * 1.2:
+                result["risk"] += 10
+                result["messages"].append(f"Pool '{name}': dati oltre il target_size_bytes usato per calcolare i PG")
+                result["suggestions"].append(f"Aggiornare target_size_bytes del pool {name} alla dimensione attesa")
+            if settings["mode"] == "off":
+                result["messages"].append(f"Pool '{name}': target impostato ma autoscaler disattivato (sizing manuale)")
 
-    recovery_pools = []
-    for entry in as_list(data.get("pool_stats"), ("pools", "stats")):
-        if not isinstance(entry, dict):
-            continue
-        rates = as_dict(entry.get("recovery_rate"))
-        rate = as_number(rates.get("read_bps", rates.get("write_bps")))
-        if rate > 0:
-            recovery_pools.append(_pool_name(entry))
-
+    recovery_pools = recovering_pools(data.get("pool_stats"))
     if recovery_pools:
         result["messages"].append("Recovery/backfill attivo su: " + ", ".join(recovery_pools))
         if nearfull:

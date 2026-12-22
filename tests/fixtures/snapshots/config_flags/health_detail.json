@@ -1,0 +1,1 @@
+{"status":"HEALTH_OK","checks":{"POOL_SCRUB_FLAGS":{"severity":"HEALTH_OK","summary":{"message":"Some pool(s) have the nodeep-scrub flag(s) set","count":0},"detail":[{"message":"Pool vms has nodeep-scrub flag"}],"muted":false}},"mutes":[]}

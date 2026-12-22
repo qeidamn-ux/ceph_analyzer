@@ -85,6 +85,9 @@ from modules import my_module
 (run_module("my_module", my_module.analyze, data),)
 ```
 
+Then add the module name to `MODULE_AREAS` in `core/scoring.py`. Without it the
+module becomes an area of its own and its risk is added to the others.
+
 ### 3. Write tests
 
 Create `tests/test_my_module.py`:
@@ -117,6 +120,17 @@ def test_critical():
     assert any("critically high" in m for m in result["messages"])
 ```
 
+Hand-written dictionaries only prove that the module agrees with itself. When the
+module reads a Ceph file, also run it on a real snapshot:
+
+```python
+from tests.conftest import snapshot_data
+
+
+def test_on_real_snapshot():
+    assert my_module.analyze(snapshot_data("healthy"))["risk"] == 0
+```
+
 ### 4. Run tests
 
 ```bash
@@ -140,6 +154,7 @@ Modules must never crash on unexpected input. Use helpers from
 | `mean(values)` | Arithmetic mean, returns 0 for empty lists |
 | `median(values)` | Median value, returns 0 for empty lists |
 | `device_classes(value)` | Extracts device class mapping |
+| `osd_latencies`, `pg_states`, `stuck_pgs`, `mgr_modules`, `cephfs_filesystems`, ... | Parsers of the real Ceph formats: use them instead of reading the raw JSON again |
 
 **Rules**:
 - Never use `data["key"]` — always `data.get("key", {})`.
@@ -161,9 +176,10 @@ The full list of keys available in the `data` dict is defined in
 - `mon_dump`, `quorum_status` — MON data
 - `pool_detail`, `pool_autoscale`, `pool_stats` — pool data
 - `crush_dump`, `crush_tree`, `crush_rule_dump` — CRUSH data
-- `fs_ls`, `fs_status`, `mds_stat`, `mds_dump` — CephFS/MDS
+- `fs_ls`, `fs_status`, `mds_stat`, `fs_dump` — CephFS/MDS
 - `mds_damage_by_fs`, `mds_blocked_ops_by_daemon` — per-fs/daemon
-- `mds_pods_k8s`, `mon_pods_k8s`, `nodes_k8s` — Kubernetes
+- `mds_pods_k8s`, `mon_pods_k8s`, `nodes_k8s`, `events_failedmount_k8s`,
+  `events_provisioning_k8s` — Kubernetes
 - `manifest` — collection metadata
 
 ---

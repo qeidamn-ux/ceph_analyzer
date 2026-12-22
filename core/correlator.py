@@ -3,13 +3,19 @@
 Le regole R1–R20 lavorano SOLO sui fatti normalizzati da ``core.facts``.
 Non eseguono comandi sui cluster, non modificano dati e non cambiano il
 risk score dei moduli: producono diagnosi con ``confidence``, ``evidence``,
-azione consigliata e runbook di riferimento. I campi ``severity``/``confidence``
-sono pensati per l'alerting della Fase 4, non per scatenare azioni automatiche.
+azione consigliata e runbook di riferimento.
+
+``confidence`` e' un peso fisso assegnato a mano a ogni regola: ordina le
+regole per affidabilita' attesa, NON e' una probabilita' misurata e non cambia
+con le evidenze del singolo caso. Con ``severity`` serve a filtrare gli avvisi,
+non a scatenare azioni automatiche.
 """
 
 import re
 
 _MISSING = object()
+# Default di mon_clock_drift_allowed: oltre, Ceph alza MON_CLOCK_SKEW.
+SKEW_THRESHOLD = 0.05
 CLIENT_RE = re.compile(r"client\.(\d+)")
 
 # Quali file devono essere disponibili per poter dire che una regola
@@ -22,19 +28,19 @@ DATA_REQUIREMENTS = {
     "R4": ("pg_dump_stuck", "osd_blocked_ops", "osd_df"),
     "R5": ("pg_stat", "pool_detail"),
     "R6": ("pg_stat", "osd_stat"),
-    "R7": ("time_sync", "mon_dump"),
-    "R8": ("mon_pods_k8s", "mon_dump"),
-    "R9": ("nodes_k8s", "mon_dump"),
-    "R10": ("mgr_modules", "mgr_dump"),
+    "R7": ("time_sync", "mons"),
+    "R8": ("mon_pods_k8s", "mons"),
+    "R9": ("nodes_k8s", "mons"),
+    "R10": ("mgr_dump",),
     "R11": ("health_detail", "mon_pods_k8s"),
     "R12": ("mds_cache_status_by_daemon", "mds_perf_dump_by_daemon"),
     "R13": ("mds_blocked_ops_by_daemon", "mds_session_ls_by_daemon"),
-    "R14": ("cephfs_clients", "auth", "ceph_log"),
+    "R14": ("auth", "events_failedmount_k8s"),
     "R15": ("crash", "ceph_log"),
     "R16": ("history", "osd_df"),
     "R17": ("pool_autoscale", "df"),
     "R18": ("orch_ps", "ceph_log"),
-    "R19": ("nfs_cluster_ls", "mgr_modules"),
+    "R19": ("mgr_modules", "pool_detail"),
     "R20": ("manifest", "osd_perf"),
 }
 
@@ -118,14 +124,22 @@ def r3(facts):
 
 def r4(facts):
     recovery, pg, osd = facts["recovery"], facts["pg"], facts["osd"]
-    if not (recovery["stalled"] and recovery["blocked"] > 0 and pg["stuck"] and osd["nearfull_osds"]):
+    # toofull lo dichiara Ceph; altrimenti servono tutti gli indizi insieme.
+    inferred = recovery["stalled"] and pg["stuck"] and osd["nearfull_osds"]
+    if not (pg["toofull"] or inferred):
         return None
-    return [
-        f"operazioni bloccate lato OSD: {recovery['blocked']}",
-        f"PG bloccati: {sum(pg['stuck'].values())} ({_join(sorted(pg['stuck']))})",
-        "nessuna recovery attiva nei dati di progress",
-        f"OSD nearfull: {_join(osd['nearfull_osds'])}",
-    ]
+    evidence = []
+    if pg["toofull"]:
+        evidence.append(f"PG in backfill_toofull/recovery_toofull: {pg['toofull']}")
+    if pg["stuck"]:
+        evidence.append(f"PG bloccati: {sum(pg['stuck'].values())} ({_join(sorted(pg['stuck']))})")
+    if recovery["blocked"]:
+        evidence.append(f"OSD che bloccano il peering: {_join(recovery['blocking_osds'])}")
+    if not recovery["active"]:
+        evidence.append("nessun PG in recovery/backfill")
+    if osd["nearfull_osds"]:
+        evidence.append(f"OSD nearfull: {_join(osd['nearfull_osds'])}")
+    return evidence
 
 
 def r5(facts):
@@ -153,48 +167,55 @@ def r6(facts):
 
 
 def r7(facts):
+    # Con il quorum perso 'time-sync-status' non risponde: il caso osservabile
+    # e' lo skew con uno o piu' MON gia' fuori da un quorum ancora valido.
     clock = facts["clock"]
-    if clock["max_offset_s"] <= 0.1 or clock["quorum_ok"]:
+    missing = clock["total_mons"] - len(clock["quorum"])
+    if clock["max_offset_s"] <= SKEW_THRESHOLD or (missing <= 0 and not clock["quorum_mismatch"]):
         return None
-    evidence = [f"offset clock massimo {clock['max_offset_s']:.3f}s (> 0.100s)", "quorum non stabile nei dati raccolti"]
+    evidence = [f"offset clock massimo {clock['max_offset_s']:.3f}s (> {SKEW_THRESHOLD:.3f}s)"]
+    if missing > 0:
+        evidence.append(f"MON in quorum {len(clock['quorum'])}/{clock['total_mons']}")
     if clock["quorum_mismatch"]:
         evidence.append("quorum incoerente tra mon_dump.json e quorum_status.json")
     return evidence
 
 
+def _mon_out_evidence(mon):
+    """Prima evidenza di R8/R9, None se tutti i MON sono in quorum."""
+    if not mon["total"] or len(mon["quorum"]) >= mon["total"]:
+        return None
+    required = mon["total"] // 2 + 1
+    state = "perso" if len(mon["quorum"]) < required else "ridotto"
+    return f"quorum {state}: {len(mon['quorum'])}/{mon['total']} (maggioranza {required})"
+
+
 def r8(facts):
     mon = facts["mon"]
-    required = mon["total"] // 2 + 1 if mon["total"] else 0
-    if not (required and len(mon["quorum"]) < required and mon["pending_without_node"]):
+    quorum = _mon_out_evidence(mon)
+    if not (quorum and mon["pending_without_node"]):
         return None
-    return [
-        f"quorum {len(mon['quorum'])}/{mon['total']} (maggioranza {required})",
-        "pod MON Pending senza nodeName: " + _join(mon["pending_without_node"]),
-    ]
+    return [quorum, "pod MON Pending senza nodeName: " + _join(mon["pending_without_node"])]
 
 
 def r9(facts):
     mon = facts["mon"]
-    required = mon["total"] // 2 + 1 if mon["total"] else 0
-    if not (required and len(mon["quorum"]) < required and mon["node_not_ready"]):
+    quorum = _mon_out_evidence(mon)
+    if not (quorum and mon["node_not_ready"]):
         return None
-    return [
-        f"quorum {len(mon['quorum'])}/{mon['total']} (maggioranza {required})",
-        "nodi Kubernetes non Ready: " + _join(mon["node_not_ready"]),
-    ]
+    return [quorum, "nodi Kubernetes non Ready: " + _join(mon["node_not_ready"])]
 
 
 def r10(facts):
     mgr = facts["mgr"]
     if mgr["available"] is not False:
         return None
-    dependent = [name for name in mgr["disabled_modules"] if name in ("nfs", "orch", "orchestrator", "dashboard")]
-    if not dependent:
-        return None
-    return [
-        "MGR non disponibile",
-        "moduli dipendenti disattivati: " + _join(dependent),
-    ]
+    evidence = ["MGR non disponibile"]
+    if mgr["enabled_modules"]:
+        evidence.append("moduli fermi con lui: " + _join(mgr["enabled_modules"]))
+    if mgr["skipped_commands"]:
+        evidence.append(f"dati non raccolti per questo motivo: {len(mgr['skipped_commands'])} file")
+    return evidence
 
 
 def r11(facts):
@@ -208,14 +229,12 @@ def r11(facts):
 
 def r12(facts):
     cephfs = facts["cephfs"]
-    if not (cephfs["cache_growing"] and cephfs["trim_stalled"] and cephfs["cache_started_at"]):
+    if not (cephfs["cache_growing"] and cephfs["trim_stalled"]):
         return None
-    evidence = ["cache MDS in crescita monotona su più raccolte: " + _join(cephfs["cache_growing"])]
-    evidence.append("backlog trim fermo (evtrm=0 / trim ratio basso)")
-    names = {str(name) for name in cephfs["cache_started_at"]}
-    if names:
-        evidence.append("startedAt disponibile per: " + _join(sorted(names)))
-    return evidence
+    return [
+        "cache MDS in crescita monotona su più raccolte, senza riavvii nel mezzo: " + _join(cephfs["cache_growing"]),
+        "segmenti di journal oltre la soglia di MDS_TRIM: " + _join(cephfs["trim_stalled"]),
+    ]
 
 
 def r13(facts):
@@ -235,29 +254,22 @@ def r13(facts):
 
 def r14(facts):
     cephfs, events = facts["cephfs"], facts["events"]
-    if not (
-        cephfs["csi_sessions_missing"]
-        and cephfs["auth_cap_missing"]
-        and (events["pvc_pending"] or events["failed_mount"])
-    ):
+    if not (cephfs["auth_cap_missing"] and (events["pvc_pending"] or events["failed_mount"])):
         return None
-    evidence = [
-        "client CephFS presenti ma sessioni per-daemon non raccolte",
-        "cap mds mancanti: " + _join(cephfs["auth_cap_missing"]),
-    ]
-    if events["pvc_pending"]:
-        evidence.append("PVC Pending: " + _join(events["pvc_pending"], 2))
+    evidence = ["cap mds mancanti: " + _join(cephfs["auth_cap_missing"])]
     if events["failed_mount"]:
-        evidence.append("FailedMount: " + _join(events["failed_mount"], 2))
+        evidence.append("eventi FailedMount: " + _join(events["failed_mount"], 2))
+    if events["pvc_pending"]:
+        evidence.append("eventi ProvisioningFailed: " + _join(events["pvc_pending"], 2))
     return evidence
 
 
 def r15(facts):
     events, cephfs = facts["events"], facts["cephfs"]
-    if not (events["crashes"] > 0 and cephfs["mds_restarts"]):
+    if not (events["mds_crashes"] > 0 and cephfs["mds_restarts"]):
         return None
     return [
-        f"crash report non archiviati: {events['crashes']}",
+        f"crash report MDS non archiviati: {events['mds_crashes']}",
         "restart/terminazione MDS nei log o nei pod: " + _join(cephfs["mds_restarts"], 2),
         "verificare la sequenza temporale prima di attribuire la causa all'OOM",
     ]
@@ -322,15 +334,18 @@ def r18(facts):
         return None
     found = []
     for daemon in stopped:
-        short = str(daemon).split(" (")[0].strip()
-        tokens = [token for token in re.split(r"[.\s]", short) if token]
-        if any(token and token in error for error in errors for token in tokens):
+        # Nome completo del demone: cercare le singole parti ('rgw', 'os')
+        # collegava un rgw fermo a un errore qualsiasi che parlava di 'osds'.
+        name = str(daemon).split(" (")[0].strip()
+        pattern = re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)")
+        if any(pattern.search(error) for error in errors):
             found.append(daemon)
     if not found:
         return None
     return [
         "daemon non running: " + _join(found),
-        "errori corrispondenti nei log: " + _join(errors[:2]),
+        "errori corrispondenti nei log: "
+        + _join([e for e in errors if any(str(d).split(" (")[0].strip() in e for d in found)], 2),
     ]
 
 
@@ -339,7 +354,7 @@ def r19(facts):
     if not (orchestrator["nfs_clusters"] and "nfs" in mgr["disabled_modules"]):
         return None
     return [
-        "cluster NFS presente: " + _join(orchestrator["nfs_clusters"]),
+        "servizio NFS presente: " + _join(orchestrator["nfs_clusters"]),
         "modulo MGR 'nfs' disattivato",
     ]
 
@@ -427,8 +442,9 @@ RULES = [
         "critical",
         0.90,
         [
-            ("recovery.blocked", "recovery.blocked"),
+            ("pg.toofull", "pg.toofull"),
             ("pg.stuck", "pg.stuck"),
+            ("recovery.stalled", "recovery.stalled"),
             ("recovery.active", "recovery.active"),
             ("osd.nearfull_osds", "osd.nearfull_osds"),
         ],
@@ -461,14 +477,14 @@ RULES = [
         "Causa tempo (clock skew) invece dello storage",
         "high",
         0.90,
-        [("clock.max_offset_s", "clock.max_offset_s"), ("clock.quorum_ok", "clock.quorum_ok")],
+        [("clock.max_offset_s", "clock.max_offset_s"), ("clock.quorum", "clock.quorum")],
         r7,
         "Verificare NTP/chrony sui monitor prima di investigare lo storage",
         "RB-07",
     ),
     Rule(
         "R8",
-        "Quorum perso per processo/store MON",
+        "MON fuori quorum: pod non schedulato",
         "high",
         0.85,
         [
@@ -477,12 +493,12 @@ RULES = [
             ("mon.pending_without_node", "mon.pending_without_node"),
         ],
         r8,
-        "Verificare log e store dei MON fuori quorum",
+        "Verificare perche' lo scheduler non assegna un nodo al pod (cordon, affinity, volume)",
         "RB-08",
     ),
     Rule(
         "R9",
-        "Quorum perso per nodo Kubernetes non Ready",
+        "MON fuori quorum con nodo Kubernetes non Ready",
         "high",
         0.85,
         [("mon.total", "mon.total"), ("mon.quorum", "mon.quorum"), ("mon.node_not_ready", "mon.node_not_ready")],
@@ -492,10 +508,10 @@ RULES = [
     ),
     Rule(
         "R10",
-        "MGR non disponibile: moduli dipendenti inattivi",
+        "MGR non disponibile: moduli e metriche fermi",
         "high",
         0.90,
-        [("mgr.available", "mgr.available"), ("mgr.disabled_modules", "mgr.disabled_modules")],
+        [("mgr.available", "mgr.available"), ("mgr.enabled_modules", "mgr.enabled_modules")],
         r10,
         "Verificare il MGR; non cercare la causa nei servizi che dipendono da lui",
         "RB-10",
@@ -517,7 +533,6 @@ RULES = [
         0.80,
         [
             ("cephfs.cache_growing", "cephfs.cache_growing"),
-            ("cephfs.cache_started_at", "cephfs.cache_started_at"),
             ("cephfs.trim_stalled", "cephfs.trim_stalled"),
         ],
         r12,
@@ -540,11 +555,9 @@ RULES = [
         "high",
         0.80,
         [
-            ("cephfs.session_ids", "cephfs.session_ids"),
             ("cephfs.auth_cap_missing", "cephfs.auth_cap_missing"),
             ("events.pvc_pending", "events.pvc_pending"),
             ("events.failed_mount", "events.failed_mount"),
-            ("cephfs.csi_sessions_missing", "cephfs.csi_sessions_missing"),
         ],
         r14,
         "Correggere keyring/cap dell'utente CSI",
@@ -555,7 +568,7 @@ RULES = [
         "Crash MDS dopo restart/OOM",
         "high",
         0.70,
-        [("events.crashes", "events.crashes"), ("cephfs.mds_restarts", "cephfs.mds_restarts")],
+        [("events.mds_crashes", "events.mds_crashes"), ("cephfs.mds_restarts", "cephfs.mds_restarts")],
         r15,
         "Verificare limiti memoria e cache del daemon",
         "RB-15",
@@ -596,7 +609,7 @@ RULES = [
     ),
     Rule(
         "R19",
-        "Cluster NFS vuoto con modulo disattivato",
+        "Servizio NFS presente con modulo 'nfs' disattivato",
         "info",
         0.90,
         [("orchestrator.nfs_clusters", "orchestrator.nfs_clusters"), ("mgr.disabled_modules", "mgr.disabled_modules")],
@@ -626,8 +639,9 @@ RULES = [
 # certezza che l'ambiente manca (cluster cephadm, nessun CephFS) la regola e'
 # 'not_applicable' invece di 'insufficient_data': altrimenti su un cluster
 # cephadm senza CephFS 6 regole risultano sempre "dati insufficienti".
-NEEDS_ROOK = {"R8", "R9", "R11"}
+NEEDS_ROOK = {"R8", "R9", "R11", "R14"}
 NEEDS_CEPHFS = {"R12", "R13", "R14", "R15"}
+NEEDS_ORCH = {"R18"}
 
 
 def not_applicable_reason(rule_id, facts):
@@ -636,6 +650,8 @@ def not_applicable_reason(rule_id, facts):
         return None
     if rule_id in NEEDS_ROOK and env.get("rook_known") and env.get("is_rook") is False:
         return "cluster non Rook (cephadm/bare metal)"
+    if rule_id in NEEDS_ORCH and env.get("has_orch") is False:
+        return "demoni non gestiti da 'ceph orch'"
     if rule_id in NEEDS_CEPHFS and env.get("has_cephfs") is False:
         return "nessun filesystem CephFS nel cluster"
     return None

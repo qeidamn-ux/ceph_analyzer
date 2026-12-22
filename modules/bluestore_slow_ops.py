@@ -33,11 +33,11 @@ un OSD con latenza anomala, invece di fingere di averli verificati.
 import re
 import statistics
 
+from ._common import latency_limits, osd_classes
+
 OSD_ID_PATTERN = re.compile(r"osd\.(\d+)")
-LATENCY_WARNING_MS = 100
-LATENCY_CRITICAL_MS = 500
+LATENCY_CRITICAL_FACTOR = 5  # oltre 5 volte la soglia critica della classe
 OUTLIER_FACTOR = 3  # quante volte la mediana per considerarlo un outlier netto
-OUTLIER_MARGIN_MS = 100  # margine assoluto: evita falsi outlier con mediana 0 (M1)
 
 
 def _as_ms(value):
@@ -125,6 +125,11 @@ def analyze(data):
         result["risk"] = min(result["risk"], 100)
         return result
 
+    classes = osd_classes(data)
+
+    def limit(osd_id):
+        return latency_limits(classes.get(str(osd_id)))[1]
+
     lat_by_osd = {}
     for entry in perf_infos:
         if not isinstance(entry, dict):
@@ -149,14 +154,12 @@ def analyze(data):
     # ceph), individuiamo i sospetti per soglia sui dati osd_perf.
     if not flagged_osds:
         flagged_osds = sorted(
-            osd_id
-            for osd_id, v in lat_by_osd.items()
-            if v["commit_ms"] > LATENCY_WARNING_MS or v["apply_ms"] > LATENCY_WARNING_MS
+            osd_id for osd_id, v in lat_by_osd.items() if max(v["commit_ms"], v["apply_ms"]) > limit(osd_id)
         )
         if flagged_osds:
             result["messages"].append(
                 "L'alert non specifica l'OSD esplicitamente nel detail: "
-                "individuati per soglia di latenza (>100ms) su ceph osd perf"
+                "individuati per soglia di latenza della classe su ceph osd perf"
             )
         else:
             # A3: un alert attivo non puo' finire a risk 0 senza azioni.
@@ -184,16 +187,17 @@ def analyze(data):
             continue
 
         commit_ms, apply_ms = v["commit_ms"], v["apply_ms"]
-        is_outlier = commit_ms > LATENCY_WARNING_MS or apply_ms > LATENCY_WARNING_MS
+        margin = limit(osd_id)
+        is_outlier = max(commit_ms, apply_ms) > margin
 
         if is_outlier:
             # M1: la mediana puo' essere 0: in quel caso un confronto
             # puramente moltiplicativo classificherebbe come outlier anche
             # una latenza di 1ms. Serve anche un margine assoluto.
-            is_netto = (
-                commit_ms > median_commit * OUTLIER_FACTOR and commit_ms >= median_commit + OUTLIER_MARGIN_MS
-            ) or (apply_ms > median_apply * OUTLIER_FACTOR and apply_ms >= median_apply + OUTLIER_MARGIN_MS)
-            severity = 90 if max(commit_ms, apply_ms) > LATENCY_CRITICAL_MS else 70
+            is_netto = (commit_ms > median_commit * OUTLIER_FACTOR and commit_ms >= median_commit + margin) or (
+                apply_ms > median_apply * OUTLIER_FACTOR and apply_ms >= median_apply + margin
+            )
+            severity = 90 if max(commit_ms, apply_ms) > margin * LATENCY_CRITICAL_FACTOR else 70
             result["risk"] = max(result["risk"], severity)
 
             if is_netto:

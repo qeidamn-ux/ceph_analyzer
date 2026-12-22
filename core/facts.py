@@ -11,15 +11,40 @@ leggermente diverso tra Reef e Squid non deve far cadere l'intero report.
 
 import re
 
-from modules._common import cephfs_filesystems, osd_host_map, split_log_lines
+from modules._common import (
+    as_dict,
+    as_list,
+    as_number,
+    autoscale_settings,
+    blocking_osds,
+    cephfs_filesystems,
+    is_rook,
+    latency_limits,
+    log_errors,
+    log_restarts,
+    mds_trim_backlog,
+    median,
+    mgr_modules,
+    nearfull_osds,
+    new_crashes,
+    osd_classes,
+    osd_host_map,
+    osd_latencies,
+    osd_models,
+    pg_states,
+    pool_scrub_flags,
+    recovering_pools,
+    split_log_lines,
+    stuck_pgs,
+    used_percent,
+)
 
 CLIENT_RE = re.compile(r"client\.(\d+)")
 
-ERROR_WORDS = ("error", "failed", "timeout", "refused", "corrupt")
-RESTART_WORDS = ("restart", "shutdown", "starting", "stopped", "killed", "oom")
 NEARFULL = 85
-SLOW_MS = 100
-SKEW_THRESHOLD = 0.1
+# Un outlier deve superare anche la soglia di attenzione della sua classe:
+# 6 ms contro una mediana di 1 ms non e' un disco guasto.
+OUTLIER_RATIO = 5
 
 # chiave dei fatti -> file del collector (per leggere l'esito nel manifest)
 COLLECTED_FILES = {
@@ -29,35 +54,10 @@ COLLECTED_FILES = {
     "osd_blocked_ops": "osd_blocked_ops.json",
     "nfs_cluster_ls": "nfs_cluster_ls.json",
     "progress": "progress.json",
+    "pool_autoscale": "pool_autoscale.json",
+    "events_failedmount_k8s": "events_failedmount_k8s.json",
+    "events_provisioning_k8s": "events_provisioning_k8s.json",
 }
-
-
-def as_dict(value):
-    return value if isinstance(value, dict) else {}
-
-
-def as_list(value, wrapper_keys=()):
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        for key in wrapper_keys:
-            nested = value.get(key)
-            if isinstance(nested, list):
-                return nested
-    return []
-
-
-def as_number(value, default=0):
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, (int, float)):
-        return value
-    if isinstance(value, str):
-        try:
-            return float(value.strip())
-        except ValueError:
-            return default
-    return default
 
 
 def _osd_ids(values):
@@ -77,53 +77,11 @@ def _osd_sort_key(value):
     return (0, int(text)) if text.isdigit() else (1, text)
 
 
-def _is_latency_jump(old, recent):
+def _is_latency_jump(old, recent, device_class=None):
+    # Anche qui serve la soglia assoluta: da 1 a 4 ms non e' un salto.
     old = as_number(old)
     recent = as_number(recent)
-    return old > 0 and recent > old * 3
-
-
-def median(values):
-    numbers = sorted(as_number(value) for value in values)
-    if not numbers:
-        return 0.0
-    middle = len(numbers) // 2
-    if len(numbers) % 2:
-        return numbers[middle]
-    return (numbers[middle - 1] + numbers[middle]) / 2
-
-
-def used_percent(used, available):
-    used = max(as_number(used), 0)
-    available = max(as_number(available), 0)
-    total = used + available
-    return (100.0 * used / total) if total else 0.0
-
-
-def _text(entry):
-    if isinstance(entry, str):
-        return entry
-    if isinstance(entry, dict):
-        value = entry.get("message", entry.get("msg", entry.get("log", "")))
-        return value if isinstance(value, str) else ""
-    return ""
-
-
-def _latencies(raw):
-    """Mappa {id_osd: commit+apply} da osd_perf / osd_perf_sample2."""
-    stats = as_dict(as_dict(raw).get("osdstats"))
-    infos = as_list(stats.get("osd_perf_infos"), ("osd_perf_infos",))
-    result = {}
-    for info in infos:
-        if not isinstance(info, dict) or info.get("id") is None:
-            continue
-        if isinstance(info["id"], bool):
-            continue
-        perf = as_dict(info.get("perf_stats"))
-        commit = as_number(perf.get("commit_latency_ms"))
-        apply = as_number(perf.get("apply_latency_ms"))
-        result[str(info["id"])] = commit + apply
-    return result
+    return old > 0 and recent > old * 3 and recent > latency_limits(device_class)[0]
 
 
 def _checks(data):
@@ -139,58 +97,6 @@ def _checks(data):
                 if name:
                     names.add(str(name))
     return sorted(names)
-
-
-def _metadata(data):
-    raw = data.get("osd_metadata")
-    if isinstance(raw, dict):
-        raw = as_list(raw.get("osd_metadata"), ("osds", "nodes", "metadata"))
-    result = {}
-    for entry in as_list(raw):
-        if not isinstance(entry, dict) or entry.get("id") is None:
-            continue
-        result[str(entry["id"])] = {
-            "host": entry.get("host", entry.get("hostname")),
-            "model": entry.get("device_model", entry.get("model")),
-            "class": entry.get("device_class", entry.get("class")),
-        }
-    return result
-
-
-def _device_classes(data):
-    raw = data.get("device_class")
-    result = {}
-    if isinstance(raw, dict):
-        nodes = as_list(raw.get("nodes"), ("nodes", "classes"))
-        if nodes:
-            for node in nodes:
-                if not isinstance(node, dict):
-                    continue
-                name = str(node.get("name", ""))
-                if name.startswith("osd."):
-                    result[name[4:]] = node.get("class", node.get("device_class"))
-            return result
-        for name, value in raw.items():
-            if not str(name).startswith("osd."):
-                continue
-            result[str(name)[4:]] = value.get("class", value.get("device_class")) if isinstance(value, dict) else value
-    return result
-
-
-def _nearfull_osds(osd_df):
-    nodes = as_list(as_dict(osd_df).get("nodes"), ("nodes",))
-    result = []
-    for node in nodes:
-        if not isinstance(node, dict) or str(node.get("type", "")).lower() != "osd":
-            continue
-        total = as_number(node.get("kb"))
-        if total <= 0:
-            continue
-        used = as_number(node.get("kb_used"))
-        pct = used_percent(used, total - used)
-        if pct >= NEARFULL:
-            result.append(f"osd.{node.get('id', '?')} ({pct:.0f}%)")
-    return result
 
 
 def _nearfull_hosts(osd_df_tree):
@@ -210,36 +116,20 @@ def _nearfull_hosts(osd_df_tree):
 
 
 def _pg(data):
-    summary = as_dict(as_dict(data.get("pg_stat")).get("pg_summary"))
-    degraded = inconsistent = 0
-    for entry in as_list(summary.get("num_pg_by_state"), ("states",)):
-        if not isinstance(entry, dict):
-            continue
-        name = str(entry.get("name", entry.get("state_name", ""))).lower()
-        count = int(as_number(entry.get("num", entry.get("count", 0))))
-        if "degraded" in name:
-            degraded += count
-        if "inconsistent" in name:
-            inconsistent += count
-    return {"degraded": degraded, "inconsistent": inconsistent, "stuck": _stuck(data)}
+    states = pg_states(data)
 
+    def count(*words):
+        return sum(num for name, num in states.items() if any(word in name for word in words))
 
-def _stuck(data):
-    raw = data.get("pg_dump_stuck")
-    counts = {}
-    if isinstance(raw, dict):
-        nested = raw.get("stuck", raw)
-        if isinstance(nested, dict):
-            for key, value in nested.items():
-                if isinstance(value, list) and value:
-                    counts[str(key)] = len(value)
-                elif isinstance(value, (int, float)) and not isinstance(value, bool) and value:
-                    counts[str(key)] = int(value)
-    for entry in as_list(raw):
-        if isinstance(entry, dict):
-            kind = str(entry.get("stuck_type", entry.get("state", "unknown")))
-            counts[kind] = counts.get(kind, 0) + 1
-    return counts
+    return {
+        "degraded": count("degraded"),
+        "inconsistent": count("inconsistent"),
+        # backfill_toofull / recovery_toofull: e' Ceph stesso a dire che la
+        # ricostruzione e' ferma per mancanza di spazio.
+        "toofull": count("toofull"),
+        "recovering": count("recovering", "backfilling"),
+        "stuck": stuck_pgs(data.get("pg_dump_stuck")),
+    }
 
 
 def _pool_name(entry):
@@ -294,47 +184,25 @@ def _pool_facts(data):
                 "min_size": int(as_number(pool.get("min_size"))),
             }
 
-    autoscale_off = []
-    target_exceeded = []
-    raw_autoscale = data.get("pool_autoscale")
-    entries = as_list(raw_autoscale, ("pools", "entries"))
-    if isinstance(raw_autoscale, dict) and not entries:
-        entries = [{"name": name, **as_dict(value)} for name, value in raw_autoscale.items()]
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        name = _pool_name(entry)
-        mode = entry.get("autoscale_mode", entry.get("mode"))
-        target = entry.get("target_size_bytes", entry.get("target_size"))
-        if isinstance(mode, str) and mode.lower() == "off" and target is not None:
-            autoscale_off.append(name)
-        used = _used_bytes(pools, name)
-        if target is not None and used and as_number(target) and used > as_number(target) * 1.2:
-            target_exceeded.append(name)
+    autoscale = autoscale_settings(data.get("pool_autoscale"))
+    autoscale_off = [name for name, cfg in autoscale.items() if cfg["mode"] == "off" and cfg["target"]]
+    target_exceeded = [name for name, cfg in autoscale.items() if cfg["target"] and cfg["used"] > cfg["target"] * 1.2]
 
+    pgp_targets = {
+        _pool_name(pool): as_number(pool.get("pg_placement_num_target"))
+        for pool in as_list(data.get("pool_detail"))
+        if isinstance(pool, dict)
+    }
     scrub_disabled = []
     pgp_mismatch = []
     for name, payload in sorted(as_dict(data.get("pool_settings_by_pool")).items()):
         cfg = payload if isinstance(payload, dict) else {}
-        for key in ("settings", "pool_settings", "values"):
-            nested = as_dict(cfg.get(key))
-            if nested:
-                cfg = nested
-                break
-        if cfg.get("noscrub") is True or cfg.get("nodeep_scrub") is True:
+        if pool_scrub_flags(cfg):
             scrub_disabled.append(name)
         pg_num = int(as_number(cfg.get("pg_num")))
         pgp_num = int(as_number(cfg.get("pgp_num")))
-        if pg_num and pgp_num and pgp_num < pg_num:
+        if pg_num and pgp_num and pgp_num < pg_num and pgp_targets.get(name, 0) < pg_num:
             pgp_mismatch.append(name)
-
-    recovery_pools = []
-    for entry in as_list(data.get("pool_stats"), ("pools", "stats")):
-        if not isinstance(entry, dict):
-            continue
-        rates = as_dict(entry.get("recovery_rate"))
-        if as_number(rates.get("read_bps", rates.get("write_bps"))) > 0:
-            recovery_pools.append(_pool_name(entry))
 
     return {
         "redundancy": redundancy,
@@ -344,41 +212,28 @@ def _pool_facts(data):
         "target_exceeded": target_exceeded,
         "scrub_disabled": scrub_disabled,
         "pgp_mismatch": pgp_mismatch,
-        "recovery_pools": recovery_pools,
+        "recovery_pools": recovering_pools(data.get("pool_stats")),
     }
 
 
-def _used_bytes(pools, name):
-    for pool in pools:
-        if isinstance(pool, dict) and _pool_name(pool) == name:
-            return as_number(as_dict(pool.get("stats")).get("bytes_used"))
-    return 0
+def _recovery(data, pg):
+    blocking = blocking_osds(data.get("osd_blocked_ops"))
 
-
-def _recovery(data, stuck):
-    raw = data.get("osd_blocked_ops")
-    blocked = 0
-    if isinstance(raw, dict):
-        for key in ("ops", "blocked_ops", "blocked_by", "entries"):
-            nested = raw.get(key)
-            if isinstance(nested, list):
-                blocked = len(nested)
-                break
-    if not blocked:
-        blocked = len(as_list(raw))
-
+    # L'evento 'Global Recovery Event' di progress resta aperto anche quando
+    # la recovery e' ferma: 'attiva' significa che qualcosa si muove davvero
+    # (PG in recovering/backfilling o pool con velocita' > 0).
     active = []
-    for item in as_list(data.get("progress"), ("progress", "events", "items")):
-        if not isinstance(item, dict):
-            continue
-        fraction = item.get("progress")
-        if fraction is None or (isinstance(fraction, (int, float)) and fraction < 1):
-            active.append(str(item.get("message", item.get("description", "operazione in corso"))))
+    if pg["recovering"]:
+        active.append(f"{pg['recovering']} PG in recovery/backfill")
+    pools = recovering_pools(data.get("pool_stats"))
+    if pools:
+        active.append("pool: " + ", ".join(pools))
 
     return {
-        "blocked": blocked,
+        "blocked": len(blocking),
+        "blocking_osds": [f"osd.{osd_id}" for osd_id, _ in blocking],
         "active": active,
-        "stalled": bool((stuck or blocked) and not active),
+        "stalled": bool((pg["stuck"] or blocking or pg["toofull"]) and not active),
     }
 
 
@@ -476,34 +331,21 @@ def _mon(data):
     }
 
 
-def _mgr_modules(data):
-    raw = data.get("mgr_modules")
-    enabled, disabled = set(), set()
-    if isinstance(raw, dict):
-        enabled = {str(x) for x in as_list(raw.get("enabled_modules"), ("enabled_modules",))}
-        disabled = {str(x) for x in as_list(raw.get("disabled_modules"), ("disabled_modules",))}
-        for entry in as_list(raw.get("modules"), ("modules",)):
-            if isinstance(entry, dict) and entry.get("name"):
-                (enabled if entry.get("enabled") else disabled).add(str(entry["name"]))
-    else:
-        for entry in as_list(raw):
-            if isinstance(entry, str):
-                enabled.add(entry)
-            elif isinstance(entry, dict) and entry.get("name"):
-                (enabled if entry.get("enabled") else disabled).add(str(entry["name"]))
-    return enabled, disabled
-
-
 def _mgr(data):
-    enabled, disabled = _mgr_modules(data)
+    enabled, disabled = mgr_modules(data.get("mgr_modules"))
     mgr = as_dict(data.get("mgr_dump"))
     stat = as_dict(data.get("mgr_stat"))
     available = stat.get("available", mgr.get("available", None))
     standby = int(
         as_number(stat.get("num_standby", stat.get("standbys", len(as_list(mgr.get("standbys"), ("standbys",))))))
     )
+    manifest = as_dict(data.get("manifest"))
+    if manifest.get("mgr_responding") is False:
+        available = False
+    commands = as_dict(manifest.get("commands"))
     return {
         "available": available,
+        "skipped_commands": sorted(name for name, outcome in commands.items() if outcome == "skipped_no_mgr"),
         "active": stat.get("active", stat.get("active_name", mgr.get("active_name", "?"))),
         "standby": standby,
         "enabled_modules": sorted(enabled),
@@ -513,9 +355,6 @@ def _mgr(data):
 
 def _orchestrator(data, manifest):
     ceph_cmd = str(manifest.get("ceph_command", "")) if isinstance(manifest, dict) else ""
-    mon_pods = as_list(as_dict(data.get("mon_pods_k8s")).get("items"), ("items",))
-    is_rook = bool(mon_pods) or "kubectl" in ceph_cmd or "rook" in ceph_cmd.lower()
-
     stopped = []
     daemon_entries = as_list(as_dict(data.get("orch_ps")).get("daemons"), ("daemons", "items", "ps"))
     if not daemon_entries:
@@ -535,32 +374,51 @@ def _orchestrator(data, manifest):
     raw_nfs = data.get("nfs_cluster_ls")
     if isinstance(raw_nfs, dict):
         raw_nfs = as_list(raw_nfs.get("clusters"), ("clusters", "items"))
-    clusters = [str(x) for x in as_list(raw_nfs) if isinstance(x, (str, int))]
+    clusters = {str(x) for x in as_list(raw_nfs) if isinstance(x, (str, int))}
+    # Con il modulo 'nfs' spento 'nfs cluster ls' fallisce: il servizio si
+    # riconosce dagli altri dati che lascia (servizi orch, pool .nfs).
+    for service in as_list(data.get("orch_ls")):
+        if isinstance(service, dict) and service.get("service_type") == "nfs":
+            clusters.add(str(service.get("service_name", "nfs")))
+    if any(_pool_name(pool) == ".nfs" for pool in as_list(data.get("pool_detail"))):
+        clusters.add("pool .nfs")
 
     return {
-        "is_rook": is_rook,
+        "is_rook": is_rook(data),
         "ceph_cmd": ceph_cmd,
         "stopped_daemons": stopped,
-        "nfs_clusters": clusters,
+        "nfs_clusters": sorted(clusters),
         "cephadm_data": bool(data.get("orch_ls") or data.get("orch_host_ls") or stopped),
     }
+
+
+def _k8s_events(raw, *words):
+    """Messaggi degli eventi Kubernetes che contengono una delle parole."""
+    result = []
+    for event in as_list(as_dict(raw).get("items")):
+        if not isinstance(event, dict):
+            continue
+        target = as_dict(event.get("involvedObject"))
+        message = str(event.get("message", ""))
+        if any(word in message.lower() for word in words):
+            result.append(f"{target.get('namespace', '?')}/{target.get('name', '?')}: {message}"[:200])
+    return result
 
 
 def _events(data):
     # come il modulo CEPH LOG: solo eventi recenti e non rientrati
     lines, _resolved = split_log_lines(data)
-    lower = [line.lower() for line in lines]
-    errors = [line for line, text in zip(lines, lower) if any(word in text for word in ERROR_WORDS)]
-    restarts = [line for line, text in zip(lines, lower) if any(word in text for word in RESTART_WORDS)]
-    pvc = [line for line, text in zip(lines, lower) if "pvc" in text and ("pending" in text or "failedmount" in text)]
-    failed_mount = [line for line, text in zip(lines, lower) if "failedmount" in text]
+    crashes = new_crashes(data.get("crash"))
     return {
         "log_lines": len(lines),
-        "log_errors": errors,
-        "log_restarts": restarts,
-        "pvc_pending": pvc,
-        "failed_mount": failed_mount,
-        "crashes": len(as_list(data.get("crash"), ("crash", "crashes"))),
+        "log_errors": log_errors(lines),
+        "log_restarts": log_restarts(lines),
+        # FailedMount e ProvisioningFailed sono eventi Kubernetes: nel log di
+        # Ceph non compaiono mai. Il driver CSI RBD e' escluso.
+        "failed_mount": _k8s_events(data.get("events_failedmount_k8s"), "cephfs", "mount error"),
+        "pvc_pending": _k8s_events(data.get("events_provisioning_k8s"), "cephfs"),
+        "crashes": len(crashes),
+        "mds_crashes": sum(1 for crash in crashes if str(crash.get("entity_name", "")).startswith("mds.")),
     }
 
 
@@ -582,21 +440,6 @@ def _client_ids(reqid):
         if entity.get("type") == "client" and isinstance(num, int) and not isinstance(num, bool):
             return [num]
     return []
-
-
-def _cache_started_at(data):
-    result = {}
-    for pod in as_list(as_dict(data.get("mds_pods_k8s")).get("items"), ("items",)):
-        if not isinstance(pod, dict):
-            continue
-        name = str(as_dict(pod.get("metadata")).get("name", ""))
-        for container in as_list(as_dict(pod.get("status")).get("containerStatuses"), ("containerStatuses",)):
-            if not isinstance(container, dict) or container.get("name") != "mds":
-                continue
-            running = as_dict(as_dict(container.get("state")).get("running"))
-            if running.get("startedAt"):
-                result[name] = running["startedAt"]
-    return result
 
 
 def _cephfs(data, events, module_signals):
@@ -634,48 +477,34 @@ def _cephfs(data, events, module_signals):
         if "allow" not in text:
             auth_missing.append(entity)
 
-    clients = 0
-    clients_known = False
-    for source in (data.get("fs_status"), data.get("fs_dump")):
-        for fs in cephfs_filesystems(source):
-            if "clients" in fs or "num_clients" in fs:
-                clients_known = True
-            clients += len(as_list(fs.get("clients"), ("clients",)))
-            clients += int(as_number(fs.get("num_clients")))
-
-    perf = as_dict(data.get("mds_perf_dump_by_daemon"))
-    trim_stalled = False
-    for dump in perf.values():
-        log = as_dict(as_dict(dump).get("mds_log"))
-        evadd = as_number(log.get("evadd"))
-        evtrm = as_number(log.get("evtrm"))
-        if evadd > 0 and (evtrm == 0 or evtrm / evadd < 0.7):
-            trim_stalled = True
+    known = [fs["clients"] for fs in cephfs_filesystems(data) if fs["clients"] is not None]
 
     trend_signals = as_dict(module_signals.get("MDS CACHE TREND"))
     growing = sorted(
         {value for value in as_list(trend_signals.get("cache_growing")) if isinstance(value, str) and value}
     )
 
-    mds_restarts = [line for line in events["log_restarts"] if "mds" in line.lower()]
+    mds_restarts = [line for line in events["log_restarts"] if "mds." in line.lower()]
     for pod in as_list(as_dict(data.get("mds_pods_k8s")).get("items"), ("items",)):
         metadata = as_dict(pod.get("metadata")) if isinstance(pod, dict) else {}
         name = str(metadata.get("name", ""))
         if name and "mds" in name.lower():
             for container in as_list(as_dict(pod.get("status")).get("containerStatuses"), ("containerStatuses",)):
-                state = as_dict(as_dict(container).get("state"))
-                if as_dict(state.get("terminated")).get("reason") in ("OOMKilled", "Error"):
-                    mds_restarts.append(f"{name}: OOMKilled/Error")
+                # Dopo il riavvio il motivo sta in lastState; in state c'e' il
+                # processo nuovo, gia' running.
+                for key in ("state", "lastState"):
+                    reason = as_dict(as_dict(as_dict(container).get(key)).get("terminated")).get("reason")
+                    if reason in ("OOMKilled", "Error"):
+                        mds_restarts.append(f"{name}: {reason}")
 
     return {
         "cache_growing": growing,
-        "cache_started_at": _cache_started_at(data),
-        "trim_stalled": trim_stalled,
+        "trim_stalled": sorted(mds_trim_backlog(data)),
         "blocked_reqids": blocked,
         "old_blocked_reqids": old_blocked,
         "session_ids": sessions,
-        "clients_known": clients_known,
-        "csi_sessions_missing": bool(clients and not as_dict(data.get("mds_session_ls_by_daemon"))),
+        "clients_known": bool(known),
+        "clients": sum(known),
         "auth_cap_missing": auth_missing,
         "mds_restarts": mds_restarts,
     }
@@ -708,6 +537,20 @@ def _has_cephfs(data, commands):
     return None
 
 
+def _has_orch(data, commands):
+    """True/False se si sa se cephadm gestisce i demoni; None se non si sa.
+
+    'orch ps' fallisce sia senza orchestratore sia con il MGR giu': il
+    secondo caso non dimostra nulla.
+    """
+    if data.get("orch_ps") or data.get("orch_ls") or commands.get("orch_ps.json") == "ok":
+        return True
+    mgr_ok = as_dict(data.get("mgr_stat")).get("available") is True
+    if mgr_ok and commands.get("orch_ps.json") == "warn":
+        return False
+    return None
+
+
 def _history_context(history):
     result = []
     for snap in as_list(history):
@@ -724,8 +567,8 @@ def _history_context(history):
             {
                 "timestamp": snap.get("timestamp"),
                 "occupancy_pct": occupancy,
-                "nearfull_osds": _nearfull_osds(snap.get("osd_df")),
-                "latency_ms": _latencies(snap.get("osd_perf")),
+                "nearfull_osds": nearfull_osds(snap.get("osd_df"), NEARFULL),
+                "latency_ms": osd_latencies(snap.get("osd_perf")),
                 "health": str(as_dict(as_dict(snap.get("status")).get("health")).get("status", "")),
             }
         )
@@ -760,10 +603,11 @@ def build_facts(data, module_results=None, history=None):
     signals = {name: value["signals"] for name, value in modules.items()}
     manifest = as_dict(data.get("manifest"))
 
-    latency = _latencies(data.get("osd_perf"))
-    second = _latencies(data.get("osd_perf_sample2"))
+    latency = osd_latencies(data.get("osd_perf"))
+    second = osd_latencies(data.get("osd_perf_sample2"))
     median_ms = median(list(latency.values()))
-    slow = sorted(oid for oid, value in latency.items() if value > SLOW_MS)
+    classes = osd_classes(data)
+    slow = sorted(oid for oid, value in latency.items() if value > latency_limits(classes.get(oid))[1])
     bluestore_signals = as_dict(signals.get("BLUESTORE SLOW OPS"))
     slow.extend(_osd_ids(bluestore_signals.get("alert_osds")))
     slow = sorted(set(slow), key=_osd_sort_key)
@@ -771,19 +615,18 @@ def build_facts(data, module_results=None, history=None):
     outliers = set(_osd_ids(bluestore_signals.get("outlier_osds")))
     outliers.update(_osd_ids(as_dict(signals.get("HARDWARE / DEVICE CLASS")).get("outlier_osds")))
     if not outliers and median_ms > 0:
-        outliers = {oid for oid, value in latency.items() if value > median_ms * 5}
+        outliers = {
+            oid
+            for oid, value in latency.items()
+            if value > median_ms * OUTLIER_RATIO and value > latency_limits(classes.get(oid))[0]
+        }
     worsening = sorted(oid for oid, value in second.items() if oid in latency and value > latency[oid])
     improving = sorted(
         oid for oid, value in second.items() if oid in latency and outliers and oid in outliers and value < latency[oid]
     )
 
-    metadata = _metadata(data)
-    classes = _device_classes(data)
     hosts = osd_host_map(data)
-    for oid, info in metadata.items():
-        if info.get("class"):
-            classes.setdefault(oid, info["class"])
-    models = {oid: info["model"] for oid, info in metadata.items() if info.get("model")}
+    models = osd_models(data)
     model_counts = {}
     for model in models.values():
         model_counts[str(model)] = model_counts.get(str(model), 0) + 1
@@ -796,19 +639,19 @@ def build_facts(data, module_results=None, history=None):
     clock = _quorum(data)
     events = _events(data)
     pool = _pool_facts(data)
-    stuck = _stuck(data)
+    pg = _pg(data)
     orchestrator = _orchestrator(data, manifest)
     cephfs = _cephfs(data, events, signals)
 
     stat = as_dict(data.get("osd_stat"))
-    latency_jump = bool(
-        second and any(_is_latency_jump(latency[oid], value) for oid, value in second.items() if oid in latency)
-    )
-    if not second:
-        history_latencies = [point["latency_ms"] for point in _history_context(history)]
-        if len(history_latencies) >= 2:
-            old, recent = history_latencies[-2], history_latencies[-1]
-            latency_jump = any(_is_latency_jump(old.get(oid, 0), recent.get(oid, 0)) for oid in old)
+    # Con due campioni si confrontano quelli; altrimenti lo snapshot corrente
+    # con l'ultimo dello storico (lo storico non contiene quello corrente).
+    history_points = _history_context(history)
+    if second:
+        before, after = latency, second
+    else:
+        before, after = (history_points[-1]["latency_ms"] if history_points else {}), latency
+    latency_jump = any(_is_latency_jump(before.get(oid), value, classes.get(oid)) for oid, value in after.items())
 
     available = {
         key: bool(data.get(key))
@@ -832,6 +675,8 @@ def build_facts(data, module_results=None, history=None):
             "mgr_modules",
             "orch_ps",
             "nfs_cluster_ls",
+            "events_failedmount_k8s",
+            "events_provisioning_k8s",
             "mon_pods_k8s",
             "pool_autoscale",
             "nodes_k8s",
@@ -846,7 +691,7 @@ def build_facts(data, module_results=None, history=None):
         )
     }
     available["history"] = bool(history)
-    available["cephfs_clients"] = cephfs["clients_known"]
+    available["mons"] = bool(clock["total"])
     # Un file raccolto con successo ma vuoto ('[]': nessun crash, nessun
     # blocked-by, nessun cluster NFS, pg dump_stuck vuoto su cluster sano) e'
     # un dato valido, non un dato mancante. Prima queste regole restavano
@@ -864,6 +709,7 @@ def build_facts(data, module_results=None, history=None):
             "is_rook": orchestrator["is_rook"],
             "rook_known": _rook_known(orchestrator),
             "has_cephfs": _has_cephfs(data, commands),
+            "has_orch": _has_orch(data, commands),
             "timestamp_utc": manifest.get("timestamp_utc"),
             "health_prev": manifest.get("health_prev"),
             "health_now": manifest.get("health_now", as_dict(as_dict(data.get("status")).get("health")).get("status")),
@@ -890,17 +736,16 @@ def build_facts(data, module_results=None, history=None):
             "out": max(int(as_number(stat.get("num_osds"))) - int(as_number(stat.get("num_in_osds"))), 0)
             if stat
             else 0,
-            "nearfull": stat.get("full") is True or stat.get("nearfull") is True,
-            "nearfull_osds": _nearfull_osds(data.get("osd_df")),
+            "nearfull_osds": nearfull_osds(data.get("osd_df"), NEARFULL),
             "nearfull_hosts": _nearfull_hosts(data.get("osd_df_tree")),
             "host_by_osd": {k: v for k, v in hosts.items() if v},
             "class_by_osd": {k: v for k, v in classes.items() if v},
             "model_by_osd": models,
             "majority_model": majority_model,
         },
-        "pg": _pg(data),
+        "pg": pg,
         "pool": pool,
-        "recovery": _recovery(data, stuck),
+        "recovery": _recovery(data, pg),
         "clock": {
             "max_offset_s": max(_offsets(data), default=0.0),
             "quorum_ok": clock["quorum_ok"],
@@ -916,7 +761,7 @@ def build_facts(data, module_results=None, history=None):
         "capacity": {
             "nearfull_pools": pool["nearfull_pools"],
             "recovery_pools": pool["recovery_pools"],
-            "history": _history_context(history),
+            "history": history_points,
         },
         "modules": {
             "risk": {name: value["risk"] for name, value in modules.items()},

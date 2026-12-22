@@ -13,4 +13,6 @@ SCP_PORT="${SCP_PORT-22}"
 SOLO_SE_LEADER="${SOLO_SE_LEADER-0}"
 
 # CMD_TIMEOUT="${CMD_TIMEOUT-30}"
+# Durata massima della raccolta in secondi (0 = nessun limite).
+# MAX_RUNTIME="${MAX_RUNTIME-1200}"
 # SAMPLE_INTERVAL="${SAMPLE_INTERVAL-0}"

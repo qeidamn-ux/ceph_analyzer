@@ -35,6 +35,12 @@ EXPECTED_NAMES = {
     "cluster_network",
     "auth_allow_insecure_global_id_reclaim",
     "osd_memory_target_autotune",
+    # scritti da cephadm per ogni servizio MDS e RGW (cephadmservice.py)
+    "mds_join_fs",
+    "rgw_frontends",
+    "rgw_realm",
+    "rgw_zonegroup",
+    "rgw_zone",
 }
 EXPECTED_PREFIXES = ("mgr/",)
 
@@ -55,12 +61,22 @@ def _site_expected():
         return set()
 
 
-def _is_expected(entry, site=frozenset()):
+def _autotuned_memory(configs):
+    """True se cephadm regola da solo osd_memory_target, host per host."""
+    return any(
+        isinstance(c, dict) and c.get("name") == "osd_memory_target_autotune" and str(c.get("value")).lower() == "true"
+        for c in configs
+    )
+
+
+def _is_expected(entry, site=frozenset(), autotuned=False):
     if not isinstance(entry, dict):
         return False
     name = entry.get("name")
     if not isinstance(name, str):
         return False
+    if name == "osd_memory_target" and autotuned and str(entry.get("mask", "")).startswith("host:"):
+        return True
     return name in EXPECTED_NAMES or name in site or name.startswith(EXPECTED_PREFIXES)
 
 
@@ -80,8 +96,9 @@ def analyze(data):
     # mgr) sono presenti su OGNI cluster cephadm: contarle come override dava
     # un rischio 10 permanente (score massimo 90 su un cluster sano).
     site = _site_expected()
-    expected = [c for c in configs if _is_expected(c, site)]
-    overrides = [c for c in configs if _is_override(c) and not _is_expected(c, site)]
+    autotuned = _autotuned_memory(configs)
+    expected = [c for c in configs if _is_expected(c, site, autotuned)]
+    overrides = [c for c in configs if _is_override(c) and not _is_expected(c, site, autotuned)]
     if expected:
         result["messages"].append(
             f"{len(expected)} parametri attesi da cephadm/bootstrap o config_attesi.txt (non contati come override)"

@@ -5,31 +5,18 @@ disco, piu' OSD lenti sullo stesso host indicano un bottleneck condiviso
 (rete/controller) e non giustificano sostituzioni multiple.
 """
 
-from ._common import as_dict, as_list, as_number, device_classes, median, osd_host_map
+from ._common import (
+    as_dict,
+    latency_limits,
+    median,
+    osd_classes,
+    osd_host_map,
+    osd_latencies,
+    osd_models,
+)
 
 OUTLIER_RATIO = 5.0
 SHARED_RATIO = 3.0
-
-
-def _metadata(data):
-    raw = data.get("osd_metadata")
-    if isinstance(raw, dict):
-        raw = as_list(raw.get("osd_metadata"), ("osds", "nodes"))
-    return [m for m in as_list(raw) if isinstance(m, dict)]
-
-
-def _latencies(data, key="osd_perf"):
-    stats = as_dict(data.get(key)).get("osdstats")
-    infos = as_list(as_dict(stats).get("osd_perf_infos"), ("osd_perf_infos",))
-    result = {}
-    for info in infos:
-        if not isinstance(info, dict) or info.get("id") is None:
-            continue
-        perf = as_dict(info.get("perf_stats"))
-        commit = as_number(perf.get("commit_latency_ms"))
-        apply = as_number(perf.get("apply_latency_ms"))
-        result[str(info["id"])] = commit + apply
-    return result
 
 
 def analyze(data):
@@ -41,23 +28,20 @@ def analyze(data):
         "signals": {"outlier_osds": []},
     }
 
-    latencies = _latencies(data)
+    latencies = osd_latencies(data.get("osd_perf"))
     if not latencies:
         result["messages"].append("Dati di latenza OSD non disponibili (osd_perf.json assente o vuoto)")
         return result
 
-    classes = device_classes(data.get("device_class"))
+    classes = osd_classes(data)
     osd_hosts = osd_host_map(data)
-    metadata = {}
-    for entry in _metadata(data):
-        if entry.get("id") is not None:
-            metadata[str(entry["id"])] = entry
+    models_by_osd = osd_models(data)
 
     grouped = {}
     baselines = {}
     outlier_baselines = {}
     for osd_id, latency in latencies.items():
-        device_class = classes.get(osd_id, "unknown")
+        device_class = classes.get(osd_id) or "unknown"
         grouped.setdefault(device_class, {})[osd_id] = latency
 
     for device_class, values in sorted(grouped.items()):
@@ -68,7 +52,14 @@ def analyze(data):
         if baseline <= 0:
             continue
 
-        outliers = [(osd_id, latency) for osd_id, latency in values.items() if latency > baseline * OUTLIER_RATIO]
+        # Il solo rapporto non basta: 6 ms contro una mediana di 1 ms non e'
+        # un guasto. Serve anche superare la soglia di attenzione della classe.
+        floor = latency_limits(device_class)[0]
+        outliers = [
+            (osd_id, latency)
+            for osd_id, latency in values.items()
+            if latency > baseline * OUTLIER_RATIO and latency > floor
+        ]
         for osd_id, latency in sorted(outliers):
             outlier_baselines[osd_id] = baseline
             result["signals"]["outlier_osds"].append(str(osd_id))
@@ -81,7 +72,7 @@ def analyze(data):
                 f"Verificare 'ceph device info' e SMART di osd.{osd_id}; non sostituire tutti gli OSD"
             )
 
-        slow = [osd_id for osd_id, latency in values.items() if latency > baseline * SHARED_RATIO]
+        slow = [osd_id for osd_id, latency in values.items() if latency > baseline * SHARED_RATIO and latency > floor]
         if (
             len(slow) > 1
             and all(osd_hosts.get(osd_id) for osd_id in slow)
@@ -94,11 +85,7 @@ def analyze(data):
             )
             result["suggestions"].append("Verificare rete, controller e carico dell'host prima di sostituire i dischi")
 
-        models = {
-            as_dict(metadata.get(osd_id)).get("device_model")
-            for osd_id in values
-            if as_dict(metadata.get(osd_id)).get("device_model")
-        }
+        models = {models_by_osd[osd_id] for osd_id in values if osd_id in models_by_osd}
         if len(models) > 1:
             result["messages"].append(
                 f"Classe '{device_class}' con modelli di disco eterogenei: {', '.join(sorted(models))}"
@@ -107,7 +94,7 @@ def analyze(data):
     # Fase 2: secondo campione di osd_perf. La differenza tra due punti
     # distingue un picco transitorio da un degrado progressivo, senza
     # trasformare un singolo campione in una diagnosi certa.
-    second = _latencies(data, "osd_perf_sample2")
+    second = osd_latencies(data.get("osd_perf_sample2"))
     if second:
         manifest = as_dict(data.get("manifest"))
         interval = manifest.get("sample_interval_seconds", "?")

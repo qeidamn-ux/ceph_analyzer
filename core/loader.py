@@ -81,8 +81,30 @@ class DataLoader:
 
         return result
 
+    def _quorum_from_mon_status(self, data):
+        """Senza quorum mon_dump e quorum_status mancano: si ricavano da mon_status.
+
+        Il collector lo legge dal socket locale dei MON, che risponde anche
+        senza quorum. Tra piu' MON vale quello che ne vede di piu'. Se il
+        quorum si e' perso a raccolta iniziata, i file raccolti prima
+        descrivono ancora un quorum sano: vale mon_status, piu' recente.
+        """
+        manifest = data["manifest"]
+        lost = isinstance(manifest, dict) and manifest.get("no_quorum") is True
+        statuses = [
+            status
+            for status in data["mon_status_by_daemon"].values()
+            if isinstance(status, dict) and isinstance(status.get("monmap"), dict)
+        ]
+        if not statuses or (not lost and (data["mon_dump"] or data["quorum_status"])):
+            return
+        best = max(statuses, key=lambda status: len(status.get("quorum") or []))
+        quorum = best.get("quorum") or []
+        data["mon_dump"] = {**best["monmap"], "quorum": quorum}
+        data["quorum_status"] = {"quorum": quorum, "monmap": best["monmap"]}
+
     def load_all(self):
-        return {
+        data = {
             "status": self._load("status.json"),
             "health_detail": self._load("health_detail.json"),
             "osd_tree": self._load("osd_tree.json"),
@@ -122,7 +144,6 @@ class DataLoader:
             "device_class": self._load("device_class.json"),
             "osd_metadata": self._load("osd_metadata.json"),
             "device_ls": self._load("device_ls.json"),
-            "ec_profiles": self._load("ec_profiles.json"),
             "orch_ls": self._load("orch_ls.json"),
             "orch_host_ls": self._load("orch_host_ls.json"),
             "orch_ps": self._load("orch_ps.json"),
@@ -132,7 +153,6 @@ class DataLoader:
             "fs_status": self._load("fs_status.json"),
             "fs_dump": self._load("fs_dump.json"),
             "mds_stat": self._load("mds_stat.json"),
-            "mds_dump": self._load("mds_dump.json"),
             "auth": self._load("auth.json"),
             "ceph_log": self._load("ceph_log.json", default=[]),
             # MDS DAMAGE / SUBVOLUME INTEGRITY / REPLAY LAG (per-filesystem,
@@ -141,6 +161,10 @@ class DataLoader:
             "subvolumegroup_by_fs": self._load_glob("subvolgroup_*.json"),
             "mds_perf_dump_by_daemon": self._load_glob("mds_perf_dump_*.json"),
             "mds_cache_status_by_daemon": self._load_glob("mds_cache_status_*.json"),
+            # uptime del processo, per riconoscere i riavvii anche fuori da Rook
+            "mds_status_by_daemon": self._load_glob("mds_status_*.json"),
+            # solo quando il cluster non ha quorum (socket locale dei MON)
+            "mon_status_by_daemon": self._load_glob("mon_status_*.json"),
             "mds_session_ls_by_daemon": self._load_glob("mds_session_ls_*.json"),
             "mds_blocked_ops_by_daemon": self._load_glob("mds_blocked_ops_*.json"),
             # FASE 2: pool_settings_<pool>.json, uno per pool.
@@ -149,7 +173,11 @@ class DataLoader:
             "mds_pods_k8s": self._load("mds_pods_k8s.json", default={}),
             "mon_pods_k8s": self._load("mon_pods_k8s.json", default={}),
             "nodes_k8s": self._load("nodes_k8s.json", default={}),
+            "events_failedmount_k8s": self._load("events_failedmount_k8s.json", default={}),
+            "events_provisioning_k8s": self._load("events_provisioning_k8s.json", default={}),
         }
+        self._quorum_from_mon_status(data)
+        return data
 
     def _history_snapshot_dirs(self, history_dir, max_snapshots):
         """Directory snapshot storiche valide, escluso lo snapshot corrente.
@@ -184,15 +212,15 @@ class DataLoader:
         sapere QUANDO e' avvenuto un restart, un confronto ingenuo tra
         snapshot "prima" e "dopo" un OOM sembra un'oscillazione anche se la
         crescita e' stata monotona dentro ciascun ciclo di vita del
-        processo. mds_cache_trend.py usa startedAt del container per capire
+        processo. mds_cache_trend.py usa uptime o startedAt per capire
         quali snapshot appartengono allo stesso "incarnazione" del processo
         prima di giudicare se il trend e' davvero oscillante o solo
         interrotto da un restart.
 
         history_dir: path a data/history/ (contiene sottocartelle
                      <timestamp>/ con gli stessi file del run corrente)
-        Ritorna: lista di dict {"cache_status": {...}, "pods_k8s": {...}},
-                 ordinata dal piu' vecchio al piu' recente. Snapshot senza
+        Ritorna: lista di dict {"cache_status", "pods_k8s", "mds_status",
+                 "manifest"}, ordinata dal piu' vecchio al piu' recente. Snapshot senza
                  dati di cache vengono saltati silenziosamente.
         """
         snapshot_dirs = self._history_snapshot_dirs(history_dir, max_snapshots)
@@ -203,7 +231,14 @@ class DataLoader:
             cache_status = snap_loader._load_glob("mds_cache_status_*.json")
             if cache_status:
                 pods_k8s = snap_loader._load("mds_pods_k8s.json", default={})
-                results.append({"cache_status": cache_status, "pods_k8s": pods_k8s})
+                results.append(
+                    {
+                        "cache_status": cache_status,
+                        "pods_k8s": pods_k8s,
+                        "mds_status": snap_loader._load_glob("mds_status_*.json"),
+                        "manifest": snap_loader._load("manifest.json"),
+                    }
+                )
         return results
 
     def load_history_context(self, history_dir, max_snapshots=5):

@@ -64,13 +64,21 @@ Responsible for loading all JSON files from a snapshot directory.
 
 Aggregates per-module risks into a final cluster health score.
 
-**Algorithm** (corrected October 2026):
-- The highest risk across all modules is the **primary risk** (100% weight).
-- All other non-zero risks are **secondary** (25% weight each).
-- `score = max(100 - primary - sum(secondary * 0.25), 0)`
+**Algorithm**:
+- Each module belongs to an area (`MODULE_AREAS`): data, space, performance,
+  cephfs, mon, management, configuration, events. `HEALTH` assigns each Ceph
+  check to its own area.
+- The risk of an area is the highest risk among its modules, so one OSD down,
+  seen by six modules, counts once.
+- The worst area counts in full, each other area 25%:
+  `score = max(100 - worst - sum(others * 0.25), 0)`
 
-This prevents score collapse when many modules report moderate issues
-(e.g., ten modules at risk=10 would not produce score=0).
+The area names in the output are Italian (`dati`, `spazio`, `prestazioni`,
+`cephfs`, `mon`, `gestione`, `configurazione`, `eventi`, `salute`). The JSON output
+has them in `score_areas`, which says more than the single number. Known limit:
+two independent faults in one area count as one.
+
+Scores are not comparable with those of versions that summed all modules.
 
 ### Facts Normalizer (`core/facts.py`)
 
@@ -78,7 +86,8 @@ Transforms raw JSON data and module results into normalized facts
 consumed by the correlation engine.
 
 Key normalizations:
-- OSD latencies (commit + apply), device metadata, classes
+- OSD latencies (the higher of commit and apply: on BlueStore they are the same
+  measurement), device models from `device_ids`, classes
 - PG state counts, inconsistency totals
 - Health check names and messages
 - MON quorum members, clock skew values
@@ -86,7 +95,14 @@ Key normalizations:
 - Capacity utilization percentages
 
 Constants:
-- `NEARFULL = 85%`, `SLOW_MS = 100`, `SKEW_THRESHOLD = 0.1`
+- `NEARFULL = 85%`, `SKEW_THRESHOLD = 0.05` s (the default of
+  `mon_clock_drift_allowed`)
+- latency limits per class, warning/critical in ms: HDD 50/100, SSD 20/40,
+  NVMe 10/25 (`LATENCY_LIMITS_MS` in `modules/_common.py`). These are working
+  values of this project, not Ceph defaults.
+
+The parsers of Ceph JSON live in `modules/_common.py` and are shared by modules and
+facts, so a format is described in one place only.
 
 ### Correlator (`core/correlator.py`)
 
@@ -108,7 +124,8 @@ Each diagnosis includes:
 - `status`: `matched`, `not_matched`, `insufficient_data`,
   `not_applicable` or `error`
 - `severity`: `info`, `low`, `medium`, `high` or `critical`
-- `confidence`: 0.0 to 1.0
+- `confidence`: fixed a-priori weight of the rule, 0.0 to 1.0. It does not
+  change with the evidence and is not a measured probability
 - `evidence`: list of supporting facts
 - `missing`: list of missing data fields or unavailable sources
 - `recommended_action`: remediation suggestion for matched rules
@@ -124,8 +141,8 @@ The diagnosis object also exposes aggregate lists/counts in
 
 Formats the analysis results for output.
 
-- **Text mode** (default): module-by-module findings with severity
-  indicators, suggestions, diagnosis section, final score.
+- **Text mode** (default): modules sorted by risk, suggestions, diagnosis
+  section, risk per area, final score.
 - **JSON mode** (`--json`): complete payload including framework
   version, score, all module results, and all diagnoses.
 
@@ -221,3 +238,6 @@ The framework handles format differences between Ceph versions:
 Kubernetes pod data (MDS, MON, nodes) is collected only when the
 detected transport is Rook (`kubectl` + `rook-ceph-tools`), to avoid
 collecting unrelated pod data from other clusters.
+
+If none of them answers, the collector looks for the admin socket of a local MON:
+see "When the Cluster Does Not Answer" in [collector.md](collector.md).

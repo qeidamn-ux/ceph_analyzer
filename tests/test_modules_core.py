@@ -133,7 +133,9 @@ def test_health_warn_without_check_details_keeps_risk():
     assert any("check non disponibili" in m for m in result["messages"])
 
 
-@pytest.mark.parametrize("quorum,expected_risk", [([0, 1, 2], 0), ([0, 1], 50)])
+@pytest.mark.parametrize(
+    "quorum,expected_risk", [([0, 1, 2, 3, 4], 0), ([0, 1, 2, 3], 0), ([0, 1, 2], 25), ([0, 1], 100)]
+)
 def test_mon_quorum_uses_majority_not_total(quorum, expected_risk):
     values = data(mon_dump={"mons": [{"rank": i} for i in range(5)], "quorum": quorum})
 

@@ -1,0 +1,1 @@
+{"status":"HEALTH_WARN","checks":{"MON_DOWN":{"severity":"HEALTH_WARN","summary":{"message":"1/3 mons down, quorum a,b","count":1},"detail":[{"message":"mon.c (rank 2) addr v1:192.0.2.10:6791/0 is down (out of quorum)"}],"muted":false}},"mutes":[]}

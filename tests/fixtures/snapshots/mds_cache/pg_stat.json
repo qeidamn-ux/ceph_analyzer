@@ -1,0 +1,1 @@
+{"pg_ready":true,"pg_summary":{"num_pg_by_state":[{"name":"active+clean","num":49}],"num_pgs":49,"num_bytes":1016662010,"total_bytes":25769803776,"total_avail_bytes":21435052032,"total_used_bytes":4334751744,"total_used_raw_bytes":4334751744,"read_bytes_sec":9786703,"write_bytes_sec":11445946,"io_sec":4073}}

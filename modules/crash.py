@@ -1,3 +1,6 @@
+from ._common import new_crashes
+
+
 def analyze(data):
     result = {"name": "CRASH", "risk": 0, "messages": [], "suggestions": []}
 
@@ -14,10 +17,16 @@ def analyze(data):
         result["suggestions"].append("Verificare il contenuto di crash.json")
         return result
 
-    if len(crashes) > 0:
+    recent = new_crashes(crashes)
+    if recent:
+        entities = sorted({str(entry.get("entity_name", "?")) for entry in recent})
         result["risk"] += 20
-        result["messages"].append(f"Rilevati {len(crashes)} crash report non archiviati")
-        result["suggestions"].append("Eseguire 'ceph crash archive-all' dopo l'analisi")
+        result["messages"].append(f"Rilevati {len(recent)} crash report non archiviati: {', '.join(entities[:10])}")
+        result["suggestions"].append(
+            "Leggere la causa con 'ceph crash info <id>'; archiviare ('ceph crash archive <id>') solo dopo l'analisi"
+        )
+    elif crashes:
+        result["messages"].append(f"Nessun crash da esaminare ({len(crashes)} gia' archiviati)")
     else:
         # Il loader usa [] sia per "nessun crash" sia per file mancante:
         # non dichiarare un falso "tutto bene" senza questa precisazione.

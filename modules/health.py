@@ -1,6 +1,6 @@
 import re
 
-from ._common import as_dict, as_list, data_hosts, known_hosts
+from ._common import as_dict, as_list, data_hosts, is_rook, known_hosts
 
 
 def _get_summary(details):
@@ -18,6 +18,89 @@ def _get_summary(details):
 # norebalance durante l'aggiunta dei dischi): segnalati, ma con peso basso.
 MAINTENANCE_FLAGS = {"noout", "norebalance", "nobackfill", "norecover", "noscrub", "nodeep-scrub"}
 MAINTENANCE_RISK = 10
+# Peso dei check piu' comuni. Prima ogni WARN valeva 50 e ogni ERR 100: uno
+# scrub in ritardo pesava quanto un pool quasi pieno. Un check non elencato
+# mantiene il peso predefinito della sua severita' (WARN 50, ERR 100).
+CHECK_WEIGHTS = {
+    # dati a rischio o I/O fermo
+    "PG_AVAILABILITY": 80,
+    "OBJECT_UNFOUND": 100,
+    "PG_DAMAGED": 70,
+    "OSD_SCRUB_ERRORS": 70,
+    "OSD_TOO_MANY_REPAIRS": 40,
+    "PG_DEGRADED": 30,
+    "OSD_DOWN": 40,
+    "OSD_HOST_DOWN": 40,
+    "OBJECT_MISPLACED": 5,
+    "POOL_NO_REDUNDANCY": 40,
+    # spazio
+    "OSD_BACKFILLFULL": 60,
+    "PG_BACKFILL_FULL": 60,
+    "OSD_NEARFULL": 40,
+    "POOL_NEARFULL": 40,
+    "POOL_BACKFILLFULL": 60,
+    # prestazioni
+    "SLOW_OPS": 40,
+    "BLUEFS_SPILLOVER": 20,
+    "LARGE_OMAP_OBJECTS": 20,
+    "DEVICE_HEALTH": 40,
+    # MON, MGR, demoni
+    "MON_DOWN": 40,
+    "MON_CLOCK_SKEW": 30,
+    "MON_DISK_LOW": 30,
+    "MGR_DOWN": 60,
+    "MGR_MODULE_ERROR": 40,
+    "MGR_MODULE_DEPENDENCY": 20,
+    "RECENT_CRASH": 20,
+    "RECENT_MGR_MODULE_CRASH": 15,
+    "DAEMON_OLD_VERSION": 20,
+    # CephFS
+    "FS_DEGRADED": 60,
+    "MDS_SLOW_REQUEST": 40,
+    "MDS_SLOW_METADATA_IO": 40,
+    "MDS_TRIM": 30,
+    "MDS_CACHE_OVERSIZED": 30,
+    "MDS_CLIENT_LATE_RELEASE": 20,
+    "MDS_CLIENT_RECALL": 20,
+    "MDS_CLIENT_OLDEST_TID": 20,
+    "MDS_INSUFFICIENT_STANDBY": 20,
+    # manutenzione e configurazione
+    "PG_NOT_SCRUBBED": 15,
+    "PG_NOT_DEEP_SCRUBBED": 15,
+    "POOL_SCRUB_FLAGS": 15,
+    "TOO_FEW_PGS": 10,
+    "TOO_MANY_PGS": 20,
+    "POOL_TOO_FEW_PGS": 10,
+    "POOL_TOO_MANY_PGS": 10,
+    "POOL_PG_NUM_NOT_POWER_OF_TWO": 5,
+    "POOL_APP_NOT_ENABLED": 5,
+    "AUTH_INSECURE_GLOBAL_ID_RECLAIM": 10,
+    "AUTH_INSECURE_GLOBAL_ID_RECLAIM_ALLOWED": 10,
+    "MON_MSGR2_NOT_ENABLED": 5,
+    "TELEMETRY_CHANGED": 5,
+}
+
+# Area del punteggio a cui appartiene un check (vedi core/scoring.py): lo
+# stesso guasto visto da HEALTH e dal modulo specifico conta una volta sola.
+CHECK_AREAS = (
+    ("spazio", re.compile(r"FULL$")),
+    ("prestazioni", re.compile(r"^SLOW_OPS|^BLUESTORE_SLOW|^BLOCK_DEVICE_STALLED|^BLUEFS_SPILLOVER|^DEVICE_HEALTH")),
+    ("dati", re.compile(r"^PG_|^OSD_|^OBJECT_|^OSDMAP_")),
+    ("cephfs", re.compile(r"^MDS_|^FS_")),
+    ("mon", re.compile(r"^MON_")),
+    ("gestione", re.compile(r"^MGR_|^CEPHADM_|^UPGRADE_|^DAEMON_OLD")),
+    ("eventi", re.compile(r"^RECENT_")),
+    ("configurazione", re.compile(r"^POOL_|PGS$|^AUTH_|^TELEMETRY|^TOO_FEW_OSDS")),
+)
+
+
+def check_area(check_name):
+    for area, pattern in CHECK_AREAS:
+        if pattern.search(check_name):
+            return area
+    return "salute"
+
+
 # Check che riguardano un host: se nessuno degli host citati ha OSD o MON il
 # problema non tocca i dati Ceph (es. compute senza dischi spento).
 HOST_CHECKS = {"CEPHADM_HOST_CHECK_FAILED", "CEPHADM_REFRESH_FAILED", "CEPHADM_FAILED_DAEMON"}
@@ -56,11 +139,13 @@ def _hosts_in_check(data, check_name, summary):
 
 
 def check_risk(data, check_name, details, status):
-    """Peso di un singolo check (prima: 50 per ogni WARN, 100 per ogni ERR)."""
-    default = 50 if status == "HEALTH_WARN" else 100
+    """(peso, nota) di un singolo check."""
     severity = str(as_dict(details).get("severity", status))
-    if severity == "HEALTH_ERR":
-        return 100, None
+    default = 100 if severity == "HEALTH_ERR" else 50
+    if as_dict(details).get("muted"):
+        # 'ceph health mute' e' una decisione dell'operatore: si mostra ma non
+        # pesa. Il problema sottostante resta valutato dai moduli specifici.
+        return 0, "silenziato con 'ceph health mute'"
     summary = _get_summary(details)
     if check_name == "OSDMAP_FLAGS" and _maintenance_only(summary):
         return MAINTENANCE_RISK, "flag di manutenzione pianificata"
@@ -69,13 +154,17 @@ def check_risk(data, check_name, details, status):
         with_data = data_hosts(data)
         if hosts and with_data and not (hosts & with_data):
             return HOST_WITHOUT_DATA_RISK, "host senza OSD ne' MON: " + ", ".join(sorted(hosts))
-    return default, None
+    if check_name == "PG_DAMAGED" and "unfound" in summary:
+        return 100, None
+    if severity == "HEALTH_ERR" and check_name not in ("PG_DAMAGED", "OSD_SCRUB_ERRORS", "MGR_MODULE_ERROR"):
+        # il peso ridotto vale per la severita' abituale del check
+        return 100, None
+    return CHECK_WEIGHTS.get(check_name, default), None
 
 
 def analyze(data):
-    result = {"name": "HEALTH", "risk": 0, "messages": [], "suggestions": []}
+    result = {"name": "HEALTH", "risk": 0, "messages": [], "suggestions": [], "areas": {}}
 
-    # Il wrapper in analyze.py usa probabilmente la chiave 'status' o 'health'
     status_raw = data.get("status", {})
     status_data = status_raw if isinstance(status_raw, dict) else {}
     health_raw = status_data.get("health", {})
@@ -88,13 +177,8 @@ def analyze(data):
     # CEPHADM_STRAY_DAEMON / CEPHADM_STRAY_HOST sono falsi positivi
     # strutturali — Ceph non riconosce rook come orchestratore legittimo e
     # segnala ogni daemon/host come "non gestito da cephadm", anche quando
-    # e' perfettamente gestito da rook. Non ci si basa solo sui pod MDS:
-    # un cluster rook senza CephFS non ne ha, ma ha sempre pod mon/osd.
-    is_rook_managed = any(
-        bool(data.get(key, {}).get("items"))
-        for key in ("mds_pods_k8s", "mon_pods_k8s", "osd_pods_k8s")
-        if isinstance(data.get(key, {}), dict)
-    )
+    # e' perfettamente gestito da rook.
+    is_rook_managed = is_rook(data)
     KNOWN_FALSE_POSITIVES_ROOK = {"CEPHADM_STRAY_DAEMON", "CEPHADM_STRAY_HOST"}
 
     # Check per cui esiste un modulo dedicato con analisi automatica piu'
@@ -110,7 +194,14 @@ def analyze(data):
     DELEGATED_PRESENCE_RISK = 5
 
     if status == "HEALTH_OK":
-        result["messages"].append("Stato del cluster: HEALTH_OK (Nessun problema rilevato)")
+        # Con tutti i check silenziati Ceph dichiara HEALTH_OK ma li elenca ancora.
+        muted = as_dict(health_data.get("checks"))
+        if muted:
+            result["messages"].append(f"Stato del cluster: HEALTH_OK con {len(muted)} check silenziati")
+            for check_name, details in muted.items():
+                result["messages"].append(f"[SILENZIATO] {check_name}: {_get_summary(details)}")
+        else:
+            result["messages"].append("Stato del cluster: HEALTH_OK (Nessun problema rilevato)")
     else:
         checks_raw = health_data.get("checks", {})
         checks = checks_raw if isinstance(checks_raw, dict) else {}
@@ -146,23 +237,25 @@ def analyze(data):
                 # approfondito da nessun modulo specifico).
                 non_delegated = [c for c in relevant_checks if c not in CHECKS_WITH_DEDICATED_MODULE]
                 weights = {c: check_risk(data, c, relevant_checks[c], status) for c in non_delegated}
-                if non_delegated:
-                    # il check piu' grave decide (come prima), ma ogni check ha il suo peso
-                    result["risk"] = max(w for w, _ in weights.values())
-                else:
-                    result["risk"] = DELEGATED_PRESENCE_RISK
+                for check_name in relevant_checks:
+                    weight = weights.get(check_name, (DELEGATED_PRESENCE_RISK, None))[0]
+                    if weight:
+                        area = check_area(check_name)
+                        result["areas"][area] = max(result["areas"].get(area, 0), weight)
+                # il check piu' grave decide il rischio del modulo
+                result["risk"] = max(result["areas"].values(), default=0)
 
                 for check_name, details in relevant_checks.items():
                     summary = _get_summary(details)
                     note = weights.get(check_name, (None, None))[1]
-                    suffix = f" (peso ridotto: {note})" if note else ""
+                    suffix = f" ({note})" if note else ""
                     result["messages"].append(f"[{status}] {check_name}: {summary}{suffix}")
                     if check_name in CHECKS_WITH_DEDICATED_MODULE:
                         result["suggestions"].append(
                             f"Vedi modulo dedicato '{CHECKS_WITH_DEDICATED_MODULE[check_name]}' "
                             f"per analisi automatica (OSD coinvolto, confronto latenze)"
                         )
-                    else:
+                    elif not as_dict(details).get("muted"):
                         result["suggestions"].append(f"Investigare l'allerta: {check_name}")
             else:
                 # Tutti i check attivi erano falsi positivi noti su rook:

@@ -1,3 +1,6 @@
+from ._common import as_dict, is_rook
+
+
 def analyze(data):
 
     result = {"name": "MGR", "risk": 0, "messages": [], "suggestions": []}
@@ -17,13 +20,18 @@ def analyze(data):
     standbys = standbys_raw if isinstance(standbys_raw, list) else []
 
     if not active:
-        result["risk"] += 30
-        result["messages"].append("Nessun MGR attivo")
+        result["risk"] += 60
+        result["messages"].append("Nessun MGR attivo: statistiche PG, bilanciamento e orchestratore sono fermi")
         result["suggestions"].append("Verificare: ceph mgr stat")
     elif active_available is False:
         result["risk"] += 50
         result["messages"].append(f"MGR attivo {active} non disponibile (available=false)")
         result["suggestions"].append("Verificare: ceph mgr stat e i log del demone mgr")
+    elif as_dict(data.get("manifest")).get("mgr_responding") is False:
+        # Per i MON e' attivo, ma i suoi comandi sono scaduti in raccolta.
+        result["risk"] += 60
+        result["messages"].append(f"MGR attivo {active} bloccato: non risponde ai comandi raccolti")
+        result["suggestions"].append(f"Verificare i log del MGR; per passare allo standby: ceph mgr fail {active}")
     else:
         result["messages"].append(f"MGR attivo: {active}")
 
@@ -38,7 +46,10 @@ def analyze(data):
     if len(available_standbys) == 0:
         result["risk"] += 15
         result["messages"].append("Nessun MGR standby disponibile (single point of failure)")
-        result["suggestions"].append("Aggiungere un secondo MGR: ceph orch apply mgr 2")
+        if is_rook(data):
+            result["suggestions"].append("Aggiungere un secondo MGR: spec.mgr.count: 2 nella risorsa CephCluster")
+        else:
+            result["suggestions"].append("Aggiungere un secondo MGR (con cephadm: ceph orch apply mgr 2)")
     else:
         result["messages"].append(f"{len(available_standbys)} MGR standby disponibili")
 

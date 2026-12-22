@@ -1,0 +1,1 @@
+{"status":"HEALTH_WARN","checks":{"MDS_CACHE_OVERSIZED":{"severity":"HEALTH_WARN","summary":{"message":"2 MDSs report oversized cache","count":2},"detail":[{"message":"mds.m1(mds.0): MDS cache is too large (162MB/64MB)"},{"message":"mds.m2(mds.0): MDS cache is too large (153MB/64MB); 4306 inodes in use by clients, 0 stray files"}],"muted":false}},"mutes":[]}

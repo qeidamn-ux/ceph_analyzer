@@ -263,7 +263,7 @@ def test_collector_sanitizes_per_filesystem_and_daemon_names(tmp_path):
         "#!/bin/sh\n"
         'case "$*" in\n'
         "  *'fs ls -f json'*) printf '[{\"name\":\"fs/one name\"}]' ;;\n"
-        '  *\'fs status\'*) printf \'{"mdsmap":[{"name":"mds/a b","state":"active"}]}\' ;;\n'
+        '  *\'fs dump\'*) printf \'{"filesystems":[{"mdsmap":{"fs_name":"fs/one name","info":{"gid_1":{"name":"mds/a b","state":"up:active"}}}}]}\' ;;\n'
         '  *\'-s -f json\'*) printf \'{"health":{"status":"HEALTH_OK"}}\' ;;\n'
         "  *'versions -f json'*) printf '{\"overall\":{\"ceph version 19.2.0 squid\":1}}' ;;\n"
         "  *'-f json'*) printf '{}' ;;\n"
@@ -279,6 +279,7 @@ def test_collector_sanitizes_per_filesystem_and_daemon_names(tmp_path):
         "damage_fs_one_name.json",
         "subvolgroup_fs_one_name.json",
         "mds_perf_dump_mds_a_b.json",
+        "mds_status_mds_a_b.json",
         "mds_cache_status_mds_a_b.json",
         "mds_session_ls_mds_a_b.json",
         "mds_blocked_ops_mds_a_b.json",

@@ -1,8 +1,9 @@
 """Fixtures condivise per la suite di test della release 8.9.
 
-I dati sono sintetici e riproducono i formati JSON prodotti da Ceph
-Reef/Squid e da collect.sh. Nessun test richiede un cluster reale o gli
-snapshot storici che sono stati rimossi nella release 8.9.
+Due fonti di dati: gli snapshot in tests/fixtures/snapshots, raccolti con
+collect.sh da un cluster Squid 19.2.3 di laboratorio e resi anonimi (vedi il
+README accanto), e piccoli dizionari scritti a mano negli stessi formati per
+i casi che il laboratorio non produce. Nessun test richiede un cluster.
 """
 
 import json
@@ -57,7 +58,6 @@ DATA_KEYS = {
     "device_class": {},
     "osd_metadata": [],
     "device_ls": {},
-    "ec_profiles": {},
     "orch_ls": {},
     "orch_host_ls": {},
     "orch_ps": {},
@@ -66,7 +66,6 @@ DATA_KEYS = {
     "fs_status": {},
     "fs_dump": {},
     "mds_stat": {},
-    "mds_dump": {},
     "auth": {},
     "ceph_log": [],
     "mds_damage_by_fs": {},
@@ -78,6 +77,10 @@ DATA_KEYS = {
     "mds_pods_k8s": {},
     "mon_pods_k8s": {},
     "nodes_k8s": {},
+    "mds_status_by_daemon": {},
+    "mon_status_by_daemon": {},
+    "events_failedmount_k8s": {},
+    "events_provisioning_k8s": {},
 }
 
 
@@ -125,7 +128,6 @@ FIXED_FILES = {
     "device_class": "device_class.json",
     "osd_metadata": "osd_metadata.json",
     "device_ls": "device_ls.json",
-    "ec_profiles": "ec_profiles.json",
     "orch_ls": "orch_ls.json",
     "orch_host_ls": "orch_host_ls.json",
     "orch_ps": "orch_ps.json",
@@ -134,12 +136,13 @@ FIXED_FILES = {
     "fs_status": "fs_status.json",
     "fs_dump": "fs_dump.json",
     "mds_stat": "mds_stat.json",
-    "mds_dump": "mds_dump.json",
     "auth": "auth.json",
     "ceph_log": "ceph_log.json",
     "mds_pods_k8s": "mds_pods_k8s.json",
     "mon_pods_k8s": "mon_pods_k8s.json",
     "nodes_k8s": "nodes_k8s.json",
+    "events_failedmount_k8s": "events_failedmount_k8s.json",
+    "events_provisioning_k8s": "events_provisioning_k8s.json",
 }
 
 GLOB_FILES = {
@@ -149,8 +152,20 @@ GLOB_FILES = {
     "mds_cache_status_by_daemon": "mds_cache_status_{name}.json",
     "mds_session_ls_by_daemon": "mds_session_ls_{name}.json",
     "mds_blocked_ops_by_daemon": "mds_blocked_ops_{name}.json",
+    "mds_status_by_daemon": "mds_status_{name}.json",
+    "mon_status_by_daemon": "mon_status_{name}.json",
     "pool_settings_by_pool": "pool_settings_{name}.json",
 }
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "snapshots"
+
+
+def snapshot_data(name):
+    """Dati di uno snapshot reale di laboratorio, letti dal vero DataLoader."""
+    from core.loader import DataLoader
+
+    return DataLoader(str(FIXTURES / name)).load_all()
 
 
 def write_snapshot(directory, values):

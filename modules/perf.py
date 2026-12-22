@@ -1,3 +1,6 @@
+from ._common import latency_limits, osd_classes
+
+
 def _as_ms(value):
     """Converte una latenza in millisecondi in modo difensivo (M4/B1)."""
     if isinstance(value, bool):
@@ -23,6 +26,7 @@ def analyze(data):
         result["messages"].append("Nessun dato di performance OSD trovato (dati non disponibili)")
         return result
 
+    classes = osd_classes(data)
     high_latency_count = 0
     invalid_count = 0
     total_osds = len(osd_stats)
@@ -35,9 +39,9 @@ def analyze(data):
         perf_raw = osd.get("perf_stats", {})
         perf = perf_raw if isinstance(perf_raw, dict) else {}
 
-        # Latenza di commit: tempo per scrivere nel journal/WAL
+        # Con BlueStore commit e apply sono la stessa misura: tempo medio perche'
+        # una scrittura sia persistente sul disco.
         commit_lat = _as_ms(perf.get("commit_latency_ms", 0))
-        # Latenza di apply: tempo per scrivere i dati sul disco
         apply_lat = _as_ms(perf.get("apply_latency_ms", 0))
 
         if commit_lat is None or apply_lat is None:
@@ -45,14 +49,17 @@ def analyze(data):
             result["messages"].append(f"Dati di latenza non disponibili per OSD.{osd_id}")
             continue
 
-        # Soglie di attenzione basate su best practice Ceph
-        if commit_lat > 50 or apply_lat > 50:
+        latency = max(commit_lat, apply_lat)
+        device_class = classes.get(str(osd_id))
+        warning, critical = latency_limits(device_class)
+        if latency > warning:
             high_latency_count += 1
-            severity = "CRITICO" if (commit_lat > 100 or apply_lat > 100) else "WARNING"
+            severity = "CRITICO" if latency > critical else "WARNING"
 
             result["risk"] += 20 if severity == "CRITICO" else 10
             result["messages"].append(
-                f"{severity}: OSD.{osd_id} latenza elevata ({commit_lat:g}ms commit, {apply_lat:g}ms apply)"
+                f"{severity}: OSD.{osd_id} latenza {latency:g} ms "
+                f"(classe {device_class or 'non nota'}: attenzione {warning} ms, critica {critical} ms)"
             )
 
     # Il rischio non deve crescere senza limite con il numero di OSD: il
@@ -61,7 +68,7 @@ def analyze(data):
 
     # Se non ci sono problemi, stampiamo lo stato nominale
     if high_latency_count == 0:
-        result["messages"].append(f"Analizzati {total_osds} OSD: latenze nominali (<50ms)")
+        result["messages"].append(f"Analizzati {total_osds} OSD: latenze nominali per la loro classe")
     else:
         # Suggerimenti in base ai riscontri
         result["suggestions"].append("Verificare lo stato dei dischi fisici con smartctl")

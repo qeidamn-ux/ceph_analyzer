@@ -3,8 +3,7 @@ modules/mds_cache_trend.py
 -----------------------------
 Confronta lo stato della cache MDS (numero di 'items') tra lo snapshot
 corrente e alcuni snapshot storici precedenti, per distinguere crescita
-STRUTTURALE (monotona, dovuta al bug di trimming dello standby-replay —
-vedi mds_replay_lag.py) da oscillazioni normali.
+STRUTTURALE (monotona, vedi mds_replay_lag.py) da oscillazioni normali.
 
 CORREZIONE IMPORTANTE (lezione da indagine reale, agosto 2026): un
 confronto ingenuo tra snapshot puo' sembrare "oscillante" anche quando la
@@ -16,19 +15,64 @@ come quello osservato in produzione/sviluppo su questo progetto, e' molto
 probabile che una finestra di storico di poche ore attraversi piu' di un
 restart.
 
-Per evitare questo falso negativo, il modulo usa `startedAt` del
-container (da mds_pods_k8s, raccolto per ogni snapshot storico) per
-raggruppare i punti per "incarnazione" del processo: valuta la monotonia
-SOLO tra i punti che condividono lo stesso startedAt dello snapshot
+Per evitare questo falso negativo, il modulo ricava l'ora di avvio del
+processo da `uptime` di 'ceph tell mds.<nome> status' (vale ovunque: cephadm,
+bare metal, Rook) o, negli snapshot che non lo contengono, da `startedAt` del
+container (mds_pods_k8s). Raggruppa i punti per "incarnazione" del processo e
+valuta la monotonia SOLO tra quelli avviati alla stessa ora dello snapshot
 corrente (cioe' nessun restart e' avvenuto tra quei punti e ora). Punti
 precedenti a un restart vengono esclusi dal calcolo di monotonia, non
 scartati silenziosamente: si segnala quanti ce n'erano e perche' sono
 stati esclusi.
 
 Facts-only: si attiva solo se sono presenti dati di cache nello snapshot
-corrente. Se manca lo storico o mds_pods_k8s, degrada esplicitamente
+corrente. Se manca lo storico o l'ora di avvio, degrada esplicitamente
 invece di dedurre un trend da dati insufficienti.
 """
+
+import datetime
+
+from ._common import as_dict, as_number, config_value
+
+# L'ora di avvio e' calcolata come "ora dello snapshot - uptime": la raccolta
+# dura minuti, quindi due snapshot dello stesso processo non danno lo stesso
+# valore al secondo.
+SAME_START_TOLERANCE_S = 300
+
+
+# Un MDS appena avviato riempie la cache da zero: la crescita e' un problema
+# solo quando si avvicina al limite di memoria configurato.
+DEFAULT_CACHE_LIMIT = 4 * 1024**3
+NEAR_LIMIT = 0.5
+
+
+def _cache_usage(data, daemon):
+    """Quota di mds_cache_memory_limit in uso, None se i byte mancano."""
+    pool = as_dict(as_dict(as_dict(data.get("mds_cache_status_by_daemon")).get(daemon)).get("pool"))
+    used = as_number(pool.get("bytes"))
+    limit = as_number(config_value(data, "mds_cache_memory_limit")) or DEFAULT_CACHE_LIMIT
+    return used / limit if used > 0 else None
+
+
+def _epoch(text):
+    if not isinstance(text, str):
+        return None
+    try:
+        stamp = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    return stamp.timestamp()
+
+
+def _process_start(mds_status, manifest, pods_k8s, daemon):
+    """Ora di avvio del processo MDS (epoch), None se non ricavabile."""
+    uptime = as_number(as_dict(as_dict(mds_status).get(daemon)).get("uptime"))
+    taken_at = _epoch(as_dict(manifest).get("timestamp_utc"))
+    if uptime > 0 and taken_at is not None:
+        return taken_at - uptime
+    return _epoch(_get_started_at(pods_k8s, daemon))
 
 
 def _get_started_at(pods_k8s, daemon_short_name):
@@ -88,8 +132,8 @@ def analyze(data, history_snapshots=None):
     data: snapshot corrente (stesso formato di data/latest_run caricato
           dal DataLoader), deve contenere 'mds_cache_status_by_daemon' e
           idealmente 'mds_pods_k8s'.
-    history_snapshots: lista di dict {"cache_status": {...}, "pods_k8s": {...}}
-          relativi agli snapshot storici precedenti, dal piu' vecchio al
+    history_snapshots: lista di dict {"cache_status", "pods_k8s", "mds_status",
+          "manifest"} relativi agli snapshot storici precedenti, dal piu' vecchio al
           piu' recente, ESCLUSO quello corrente. Fornita dall'orchestratore
           via loader.load_history_cache_status(). Se None o vuota, il
           modulo degrada esplicitamente.
@@ -134,13 +178,15 @@ def analyze(data, history_snapshots=None):
         if items_now == 0:
             continue
 
-        current_started_at = _get_started_at(current_pods, daemon)
+        current_started_at = _process_start(
+            data.get("mds_status_by_daemon"), data.get("manifest"), current_pods, daemon
+        )
         if current_started_at is None:
-            # Senza startedAt del processo corrente non possiamo distinguere
+            # Senza ora di avvio del processo corrente non possiamo distinguere
             # un trend reale da un restart: non calcolare e non suggerire
             # che l'assenza di segnale significhi stabilita'.
             result["messages"].append(
-                f"[{daemon}] startedAt del container 'mds' non disponibile "
+                f"[{daemon}] ora di avvio del processo non disponibile "
                 f"nello snapshot corrente: impossibile escludere restart nel "
                 f"mezzo. Trend non calcolato (non interpretare come assenza "
                 f"di crescita)."
@@ -148,8 +194,8 @@ def analyze(data, history_snapshots=None):
             continue
 
         # Costruiamo la serie SOLO con i punti storici che condividono lo
-        # stesso startedAt del processo corrente (nessun restart nel mezzo).
-        # Punti con startedAt diverso (o mancante) appartengono a
+        # stessa ora di avvio del processo corrente (nessun restart nel mezzo).
+        # Punti con ora diversa (o mancante) appartengono a
         # un'incarnazione precedente e vengono esclusi dal calcolo, ma
         # contati per trasparenza.
         same_incarnation_series = []
@@ -163,11 +209,13 @@ def analyze(data, history_snapshots=None):
             if prev_items is None:
                 continue
 
-            prev_started_at = _get_started_at(snap.get("pods_k8s", {}), daemon)
+            prev_started_at = _process_start(
+                snap.get("mds_status"), snap.get("manifest"), snap.get("pods_k8s", {}), daemon
+            )
             if prev_started_at is None:
                 excluded_no_pod_data += 1
                 continue
-            if prev_started_at == current_started_at:
+            if abs(prev_started_at - current_started_at) <= SAME_START_TOLERANCE_S:
                 same_incarnation_series.append(prev_items)
             else:
                 excluded_older_incarnation += 1
@@ -177,7 +225,7 @@ def analyze(data, history_snapshots=None):
         if excluded_no_pod_data > 0:
             result["messages"].append(
                 f"[{daemon}] {excluded_no_pod_data} punti storici senza "
-                f"startedAt Kubernetes esclusi; trend valutato solo sui punti "
+                f"ora di avvio del processo esclusi; trend valutato solo sui punti "
                 f"con incarnazione verificabile."
             )
 
@@ -209,22 +257,29 @@ def analyze(data, history_snapshots=None):
             else ""
         )
 
-        if is_monotonic_growth and growth_pct > 20:
+        usage = _cache_usage(data, daemon)
+        if is_monotonic_growth and growth_pct > 20 and usage is not None and usage < NEAR_LIMIT:
+            result["messages"].append(
+                f"[{daemon}] cache in crescita su {len(series)} raccolte{restart_note} "
+                f"({series[0]:,} -> {series[-1]:,}) ma al {usage:.0%} di mds_cache_memory_limit: riempimento normale"
+            )
+        elif is_monotonic_growth and growth_pct > 20:
             result["risk"] = max(result["risk"], 70)
             result["signals"]["cache_growing"].append(str(daemon))
             result["messages"].append(
                 f"[{daemon}] cache items in crescita monotona su "
                 f"{len(series)} raccolte{restart_note}: "
                 f"{series[0]:,} -> {series[-1]:,} ({growth_pct:+.0f}%). "
-                f"Coerente con un daemon in standby-replay che non pota "
-                f"mai la cache — vedi modulo MDS REPLAY LAG per la "
-                f"diagnosi completa e la causa nota."
+                f"Puo' essere un daemon in standby-replay che non riesce a "
+                f"potare la cache (vedi MDS REPLAY LAG) o semplicemente un "
+                f"carico in crescita. Uso di mds_cache_memory_limit: "
+                f"{'n/d' if usage is None else format(usage, '.0%')}."
             )
             result["suggestions"].append(
                 f"[{daemon}] Una crescita monotona su piu' raccolte, "
                 f"indipendentemente dall'andamento del gap del journal, "
                 f"e' un indicatore piu' affidabile del rischio OOM rispetto "
-                f"al solo gap istantaneo. Trattare come rischio strutturale."
+                f"al solo gap istantaneo."
             )
         elif not is_monotonic_growth:
             result["messages"].append(
@@ -232,9 +287,7 @@ def analyze(data, history_snapshots=None):
                 f"raccolte{restart_note} ({series[0]:,} -> {series[-1]:,}), "
                 f"non crescita monotona — comportamento compatibile con un "
                 f"ruolo attivo o standby normale (non standby-replay). Se "
-                f"questo daemon e' invece in standby-replay, verificare "
-                f"'mds_pods_k8s' per possibili restart non rilevati tra "
-                f"i punti confrontati."
+                f"questo daemon e' invece in standby-replay, sta potando."
             )
         else:
             result["messages"].append(

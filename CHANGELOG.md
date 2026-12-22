@@ -5,9 +5,70 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] - verifica 2026-12-17
+## [Unreleased]
 
-### Fixed
+### Verifica su cluster Squid 19.2.3 reale, 2026-12-22
+
+Scores change: they are not comparable with those of earlier versions.
+
+#### Security
+
+- `collect.sh`: secrets are removed from every file, not only `auth.json`.
+  Passwords in `config_dump.json` (such as `rgw_keystone_admin_password` or
+  `mgr/dashboard/RGW_API_SECRET_KEY`) and in the audit log were archived and sent
+  in clear text. **Delete existing archives and rotate the keys they contain.**
+- `Dockerfile`: runs as an unprivileged user; `collect.sh` left out (the image
+  has none of the commands it needs).
+
+#### Fixed
+
+- Field names that Ceph does not produce. Rules R4, R7, R8, R9, R10, R14, R17 and
+  R19 could never match; recovery per pool, misplaced objects, `nodeep-scrub`,
+  blocking OSDs, disabled MGR modules, CephFS standby and disk models were never
+  read. The parsers are now shared, in `modules/_common.py`.
+- MDS trim: a healthy MDS was reported as stalled (score 50 with `HEALTH_OK`). The
+  criterion is now the one of `MDS_TRIM`.
+- OSD latency: commit and apply were added up, doubling the value. Limits now
+  depend on the device class.
+- Crashes already archived, muted checks and `Health check failed` log lines no
+  longer add risk.
+- R18 linked a stopped daemon to any error containing part of its name.
+- `crush.py`: device class read from the `take` step; `pdu` is a valid type.
+- `SOLO_SE_LEADER=1` always skipped the collection on Rook and wherever the MON
+  name differs from the host name.
+- `mds_cache_trend.py`: works outside Kubernetes (process uptime); a cache that
+  is far from its limit is not a problem.
+- `mgr.py`: no `ceph orch` advice on Rook. `pg.py`: `list-inconsistent-obj` before
+  `pg repair`.
+- `config.py`: `rgw_frontends`, `mds_join_fs` and autotuned `osd_memory_target`
+  written by cephadm are not overrides.
+- `orchestrator.py`, `facts.py`: a hung MGR is reported as unavailable.
+
+#### Added
+
+- `collect.sh`: reduced collection without MON quorum, also when it is lost
+  half-way; commands that need the MGR are skipped when it is missing or hung;
+  `MAX_RUNTIME`; Kubernetes mount and provisioning events; MDS process status.
+- `crush.py`: pools whose failure domain is `osd`, or with fewer domains than
+  copies. `mon.py`: single MON and quorum without margin.
+- `version.py`: mixed minor releases, end of support, releases up to Umbrella.
+- `score_areas` in the JSON output, risk per area in the text report.
+- Tests on ten anonymised snapshots of a real lab cluster (`tests/fixtures/`).
+
+#### Changed
+
+- Score computed by area: one fault seen by several modules counts once.
+- `health.py`: a weight for each common check instead of 50 for every warning.
+- The text report lists the modules with the highest risk first.
+- `confidence` is documented as a fixed weight, not a probability.
+
+#### Removed
+
+- `mds_dump.json` (the command no longer exists) and `ec_profiles.json` (unused).
+
+### Verifica 2026-12-17
+
+#### Fixed
 
 - `collect.sh`: `run_timeout` was defined after `detect_ceph()`, so the
   kubectl/rook, podman and docker detection paths always failed with
@@ -34,7 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - `pyproject.toml`: `analyze`/`history_analyze` included as py-modules
   (installed console scripts failed with "No module named 'analyze'").
 
-### Added
+#### Added
 
 - `collect.sh`: optional `collect.conf` (git-ignored, `collect.conf.example`)
   for site values; `SOLO_SE_LEADER=1` collects only on the MON quorum leader,
@@ -46,7 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   non-Rook cluster and CephFS rules (R12-R15) without CephFS are no longer
   reported as "insufficient data".
 
-### Changed
+#### Changed
 
 - `health.py`: each check has its own weight. `OSDMAP_FLAGS` with only
   maintenance flags (noout, norebalance, nobackfill, norecover, noscrub,

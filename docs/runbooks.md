@@ -46,8 +46,8 @@ currently above threshold, or outliers are improving in the second sample.
 
 ## RB-04 — R4: Recovery blocked by lack of space
 
-**Typical evidence:** blocked recovery, stuck PGs and nearfull OSDs with no
-active progress.
+**Typical evidence:** PGs in `backfill_toofull` or `recovery_toofull`; or stuck
+PGs, nearfull OSDs and no PG recovering, all together.
 
 **Checks:**
 - Free space or add capacity before repair/reweight operations.
@@ -61,7 +61,8 @@ active progress.
 **Typical evidence:** inconsistent PGs in a pool with low `size`/`min_size`.
 
 **Checks:**
-- Inspect the acting OSDs before running `pg repair`.
+- Find out which copy is wrong before running `pg repair`:
+  `rados list-inconsistent-obj <pgid> --format=json-pretty`.
 - Confirm pool redundancy and CRUSH placement.
 - Investigate disk or network errors affecting the relevant OSDs.
 
@@ -80,8 +81,10 @@ active progress.
 
 ## RB-07 — R7: Time cause (clock skew) instead of storage
 
-**Typical evidence:** high monitor clock offsets, quorum not stable or
-quorum data inconsistent between `mon_dump` and `quorum_status`.
+**Typical evidence:** clock offset above 0.05 s with one or more MONs out of a
+quorum that still holds, or quorum data that differs between `mon_dump` and
+`quorum_status`. With the quorum lost, Ceph no longer reports the offsets: check
+the clocks by hand.
 
 **Checks:**
 - Verify NTP/chrony synchronization on monitor hosts.
@@ -90,21 +93,21 @@ quorum data inconsistent between `mon_dump` and `quorum_status`.
 
 ---
 
-## RB-08 — R8: Quorum lost for MON process/store
+## RB-08 — R8: MON out of quorum, pod not scheduled
 
-**Typical evidence:** insufficient quorum members and MON pods Pending
-without a node assignment.
+**Typical evidence:** one or more MONs out of quorum (still valid or lost) and MON
+pods Pending without a node assignment.
 
 **Checks:**
+- `kubectl describe pod` on the MON pod: cordoned node, affinity, volume.
 - Inspect logs and stores of MONs outside quorum.
-- Verify MON pod scheduling and persistent volume availability.
 - Restore enough MON members to regain majority.
 
 ---
 
-## RB-09 — R9: Quorum lost for Kubernetes node NotReady
+## RB-09 — R9: MON out of quorum, Kubernetes node NotReady
 
-**Typical evidence:** insufficient quorum members and Kubernetes nodes in
+**Typical evidence:** one or more MONs out of quorum and Kubernetes nodes in
 NotReady state.
 
 **Checks:**
@@ -114,13 +117,15 @@ NotReady state.
 
 ---
 
-## RB-10 — R10: MGR unavailable with dependent modules inactive
+## RB-10 — R10: MGR unavailable or not answering
 
-**Typical evidence:** MGR unavailable and dependent modules disabled.
+**Typical evidence:** `mgr stat` reports no active MGR, or the MGR is active for
+the MONs but its commands time out (`skipped_no_mgr` in the manifest).
 
 **Checks:**
 - Verify the active/standby MGR daemons and their logs.
-- Restore MGR availability first.
+- Restore MGR availability first. A hung MGR can be replaced by its standby with
+  `ceph mgr fail`.
 - Do not investigate dependent modules until MGR is back.
 
 ---
@@ -138,8 +143,9 @@ NotReady state.
 
 ## RB-12 — R12: MDS cache growing with trim stalled
 
-**Typical evidence:** cache items growing over multiple collections while
-journal trim is stalled.
+**Typical evidence:** cache growing over at least three collections of the same
+process, above half of `mds_cache_memory_limit`, and journal segments above the
+`MDS_TRIM` threshold (`mds_log_max_segments` x `mds_log_warn_factor`).
 
 **Checks:**
 - Collect evidence from MDS perf/cache dumps and `mds_log` counters.
@@ -161,8 +167,8 @@ journal trim is stalled.
 
 ## RB-14 — R14: Incorrect CSI CephFS credentials
 
-**Typical evidence:** CSI client capabilities missing, pending PVCs or
-mount failures, while client sessions are not collected.
+**Typical evidence:** a CSI CephFS client without `mds` capabilities together with
+Kubernetes `FailedMount` or `ProvisioningFailed` events about CephFS. Rook only.
 
 **Checks:**
 - Verify the CSI keyring and `mds` capabilities.
@@ -173,8 +179,8 @@ mount failures, while client sessions are not collected.
 
 ## RB-15 — R15: MDS crash after restart/OOM
 
-**Typical evidence:** MDS crashes or restarts correlated with OOMKilled
-events.
+**Typical evidence:** new MDS crash reports together with MDS restarts or
+OOMKilled terminations. The rule does not prove which came first.
 
 **Checks:**
 - Verify daemon memory limits and cache sizes.
@@ -209,7 +215,8 @@ occupancy.
 
 ## RB-18 — R18: Daemon not restarted after crash
 
-**Typical evidence:** stopped daemons and recent log errors.
+**Typical evidence:** a stopped daemon named in a recent log error. Not applicable
+without an orchestrator.
 
 **Checks:**
 - Inspect orchestrator state and daemon logs.
@@ -218,15 +225,15 @@ occupancy.
 
 ---
 
-## RB-19 — R19: Empty NFS cluster with module disabled
+## RB-19 — R19: NFS service present with module disabled
 
-**Typical evidence:** an NFS cluster with no exports and the `nfs` module
-disabled.
+**Typical evidence:** an NFS service in the orchestrator, or a `.nfs` pool, and the
+`nfs` MGR module disabled.
 
 **Checks:**
 - Confirm whether NFS is expected on this cluster.
 - Enable the module only if the service is actually needed.
-- Otherwise remove/ignore the empty NFS cluster.
+- If NFS is no longer used, plan the removal of the leftover service or pool.
 
 ---
 

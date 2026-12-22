@@ -228,7 +228,9 @@ def build_report(data_dir, history_dir, use_history=True):
         run_module("ceph_log_analysis", ceph_log_analysis.analyze, data),
     ]
 
-    final_score = ScoreEngine(modules_results).compute()
+    engine = ScoreEngine(modules_results)
+    final_score = engine.compute()
+    score_areas = dict(sorted(engine.areas().items(), key=lambda item: -item[1]))
 
     # Fase 3: il motore di correlazione NON modifica moduli né score.
     # Lavora sui fatti normalizzati e produce diagnosi con evidenze.
@@ -241,6 +243,7 @@ def build_report(data_dir, history_dir, use_history=True):
         "history_dir": str(history_dir) if use_history else None,
         "history_snapshots": len(history_cache_snapshots),
         "score": final_score,
+        "score_areas": score_areas,
         "modules": modules_results,
         "diagnosis": diagnosis,
     }
@@ -277,7 +280,7 @@ def main(argv=None):
         print(json.dumps(payload, indent=2, default=str))
     else:
         print("Input directory:", args.data_dir)
-        ReportBuilder(modules_results, final_score, diagnosis).print_console()
+        ReportBuilder(modules_results, final_score, diagnosis, payload["score_areas"]).print_console()
 
     if any(m.get("error") for m in modules_results) or diagnosis.get("errors"):
         return EXIT_MODULE_ERROR

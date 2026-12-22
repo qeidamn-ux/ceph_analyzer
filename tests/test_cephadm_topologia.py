@@ -342,6 +342,9 @@ def test_log_errore_recente_pesa_ancora():
         _log("2026-12-17T08:10:00.000000+0000", "Health check failed: 1 osds down (OSD_DOWN)"),
     ]
     manifest = {"timestamp_utc": "2026-12-17T08:16:24+00:00"}
+    # 'Health check failed' ripete un check che HEALTH pesa gia': non si somma
+    assert ceph_log_analysis.analyze(data(ceph_log=log, manifest=manifest))["risk"] == 0
+    log.append(_log("2026-12-17T08:11:00.000000+0000", "osd.3 failed to start"))
     assert ceph_log_analysis.analyze(data(ceph_log=log, manifest=manifest))["risk"] == 20
     # senza 'stamp' (formato vecchio) tutto resta attivo come prima
     assert ceph_log_analysis.analyze(data(ceph_log=["osd.3 failed"]))["risk"] == 20
@@ -362,7 +365,7 @@ def test_collector_scarta_output_non_json(tmp_path):
         "ceph",
         "#!/bin/sh\n"
         'case "$*" in\n'
-        "  *'mds dump -f json'*) printf 'dumped fsmap epoch 1\\n' ;;\n"
+        "  *'mon dump -f json'*) printf 'dumped monmap epoch 1\\n' ;;\n"
         "  *'-f json'*) printf '{}' ;;\n"
         "esac\nexit 0\n",
     )
@@ -371,9 +374,9 @@ def test_collector_scarta_output_non_json(tmp_path):
     env["SCP_DEST"] = ""
     _run_collector(app, env)
     latest = app / "data" / "latest_run"
-    assert not (latest / "mds_dump.json").exists()
+    assert not (latest / "mon_dump.json").exists()
     assert (latest / "status.json").exists()
     import json as _json
 
     manifest = _json.loads((latest / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["commands"]["mds_dump.json"] == "invalid_json"
+    assert manifest["commands"]["mon_dump.json"] == "invalid_json"

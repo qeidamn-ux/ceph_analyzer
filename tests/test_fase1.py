@@ -1,7 +1,7 @@
 """Fase 1 dello studio correlazioni: consumare i file già raccolti.
 
-Ogni test usa dati sintetici nei formati Reef/Squid: nessun cluster reale,
-nessuno snapshot storico, nessuna modifica al collector.
+I formati sono quelli reali di Squid 19.2.3; le condizioni che il laboratorio
+non produce sono scritte a mano negli stessi campi.
 """
 
 import json
@@ -25,23 +25,8 @@ from modules import (
 def test_capacity_detects_nearfull_target_overflow_and_recovery():
     values = data(
         df={"pools": [{"name": "ccdfs", "stats": {"bytes_used": 95, "max_avail": 5}}]},
-        pool_autoscale={
-            "pools": [
-                {
-                    "name": "ccdfs",
-                    "autoscale_mode": "off",
-                    "target_size_bytes": 70,
-                }
-            ]
-        },
-        pool_stats={
-            "pools": [
-                {
-                    "pool_name": "ccdfs",
-                    "recovery_rate": {"read_bps": 1234},
-                }
-            ]
-        },
+        pool_autoscale=[{"pool_name": "ccdfs", "pg_autoscale_mode": "off", "target_bytes": 70, "logical_used": 95}],
+        pool_stats=[{"pool_name": "ccdfs", "recovery_rate": {"recovering_bytes_per_sec": 1234}}],
     )
 
     result = capacity.analyze(values)
@@ -50,7 +35,7 @@ def test_capacity_detects_nearfull_target_overflow_and_recovery():
     joined = " ".join(result["messages"])
     assert "95.0%" in joined
     assert "QUASI PIENO" in joined
-    assert "target di autoscale" in joined
+    assert "oltre il target_size_bytes" in joined
     assert "Recovery in corso con pool nearfull" in joined
 
 
@@ -66,8 +51,20 @@ def test_crush_detects_unknown_class_and_failure_domain():
     values = data(
         crush_class_ls=["hdd"],
         crush_rule_dump=[
-            {"name": "replicated_hdd", "steps": [{"op": "chooseleaf_firstn", "type": "host"}]},
-            {"name": "replicated_ssd", "steps": [{"op": "chooseleaf_firstn", "type": "ssd"}]},
+            {
+                "rule_name": "replicated_hdd",
+                "steps": [
+                    {"op": "take", "item": -2, "item_name": "default~hdd"},
+                    {"op": "chooseleaf_firstn", "num": 0, "type": "host"},
+                ],
+            },
+            {
+                "rule_name": "replicated_ssd",
+                "steps": [
+                    {"op": "take", "item": -3, "item_name": "default~ssd"},
+                    {"op": "chooseleaf_firstn", "num": 0, "type": "host"},
+                ],
+            },
         ],
         crush_tree={"nodes": [{"id": -1, "name": "default", "type": "root"}]},
     )
@@ -121,7 +118,7 @@ def test_hardware_shared_slow_disks_are_r2():
     values = data(
         osd_perf=_perf_with_slow([3, 4]),
         device_class={"nodes": [{"name": f"osd.{i}", "class": "ssd"} for i in range(5)]},
-        osd_metadata=[{"id": i, "host": "srv-1", "device_model": "MODEL-X"} for i in range(5)],
+        osd_metadata=[{"id": i, "hostname": "srv-1", "device_ids": f"sda=MODEL-X_S{i}"} for i in range(5)],
     )
 
     result = hardware.analyze(values)
@@ -160,9 +157,9 @@ def test_hardware_shared_host_from_osd_tree_is_r2():
 # ---------------------------------------------------------------- RECOVERY
 def test_recovery_correlates_stuck_pg_blocked_ops_and_nearfull():
     values = data(
-        pg_dump_stuck={"inactive": [{"pgid": "1.0"}], "unclean": []},
-        progress={"progress": [{"message": "recovery: 10/100", "progress": 0.1}]},
-        osd_blocked_ops={"ops": [{"id": 7}]},
+        pg_dump_stuck={"stuck_pg_stats": [{"pgid": "1.0", "state": "undersized+peered"}]},
+        progress={"events": [{"message": "recovery: 10/100", "progress": 0.1}]},
+        osd_blocked_ops={"osd_blocked_by": {"osd_blocked_by_infos": [{"id": 7, "num_blocked": 3}]}},
         osd_df={"nodes": [{"id": 0, "type": "osd", "kb": 1000, "kb_used": 900}]},
     )
 
@@ -172,7 +169,7 @@ def test_recovery_correlates_stuck_pg_blocked_ops_and_nearfull():
     joined = " ".join(result["messages"])
     assert "PG bloccati: 1" in joined
     assert "Recovery/backfill attivo" in joined
-    assert "Operazioni bloccate lato OSD: 1" in joined
+    assert "osd.7 (3 PG)" in joined
     assert "R4" in " ".join(result["suggestions"])
 
 
@@ -272,7 +269,7 @@ def test_ceph_log_redacts_secrets_and_correlates_crash():
             {"message": "osd.1 OOM killed"},
             {"message": "client failed to connect"},
         ],
-        crash=[{"id": "c1"}],
+        crash=[{"crash_id": "c1", "entity_name": "mds.a"}],
     )
 
     result = ceph_log_analysis.analyze(values)
@@ -281,7 +278,7 @@ def test_ceph_log_redacts_secrets_and_correlates_crash():
     joined = " ".join(result["messages"] + result["suggestions"])
     assert "SUPERSECRET123" not in joined
     assert "<redacted>" in joined
-    assert "R15" in joined
+    assert "Crash (1) ed errori nei log" in joined
 
 
 def test_ceph_log_missing_is_facts_only():
@@ -292,25 +289,16 @@ def test_ceph_log_missing_is_facts_only():
 
 
 # ------------------------------------------------------------- CEPHFS STATE
+def _fs_dump(daemons, wanted=1, standbys=0, **mdsmap):
+    info = {f"gid_{i}": dict({"gid": i, "rank": i}, **daemon) for i, daemon in enumerate(daemons)}
+    mdsmap = dict({"fs_name": "ccdfs", "info": info, "standby_count_wanted": wanted}, **mdsmap)
+    return {"standbys": [{"name": f"s{i}"} for i in range(standbys)], "filesystems": [{"id": 1, "mdsmap": mdsmap}]}
+
+
 def test_cephfs_state_no_active_rank_and_standby_shortage():
     values = data(
-        fs_status={
-            "fsmap": {
-                "filesystems": [
-                    {
-                        "name": "ccdfs",
-                        "mdsmap": {
-                            "in": [
-                                {"rank": 0, "state": "standby"},
-                                {"rank": 1, "state": "standby"},
-                            ]
-                        },
-                        "clients": [{"id": 1}],
-                    }
-                ]
-            }
-        },
-        fs_dump={"filesystems": [{"name": "ccdfs", "standby_count_wanted": 3}]},
+        fs_dump=_fs_dump([{"name": "a", "state": "up:replay"}], wanted=3, standbys=2),
+        fs_status={"clients": [{"fs": "ccdfs", "clients": 1}], "mdsmap": [], "pools": []},
     )
 
     result = cephfs_state.analyze(values)
@@ -323,18 +311,15 @@ def test_cephfs_state_no_active_rank_and_standby_shortage():
 
 
 def test_cephfs_state_detects_laggy_mds():
-    result = cephfs_state.analyze(
-        data(
-            mds_dump={
-                "in": [
-                    {"rank": 0, "name": "mds.a", "state": "active", "laggy": True},
-                ]
-            }
-        )
-    )
+    dump = _fs_dump([{"name": "a", "state": "up:active", "laggy_since": "2026-12-22T08:00:00+0000"}], standbys=1)
+
+    result = cephfs_state.analyze(data(fs_dump=dump))
 
     assert result["risk"] == 35
-    assert any("MDS laggy" in m for m in result["messages"])
+    assert any("MDS laggy: a" in m for m in result["messages"])
+
+
+# ------------------------------------------------------------------ LOADER
 
 
 # ------------------------------------------------------------------ LOADER
@@ -355,12 +340,10 @@ def test_loader_exposes_all_fase1_files(tmp_path):
         device_class={"nodes": []},
         osd_metadata=[],
         device_ls={},
-        ec_profiles=[],
         orch_ls={},
         orch_host_ls={},
         orch_ps={},
         nfs_cluster_ls=[],
-        mds_dump={"in": []},
     )
     snapshot = write_snapshot(tmp_path / "snapshot", values)
 

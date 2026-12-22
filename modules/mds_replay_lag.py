@@ -5,26 +5,23 @@ Rileva accumulo di cache non potata su daemon MDS in standby-replay,
 confrontando lo stato del journal (wrpos/rdpos/expos, da 'perf dump')
 con lo stato della cache stessa nel tempo.
 
-CAUSA RADICE CONFERMATA (indagine reale, cluster rook-ceph, agosto 2026,
-Ceph 18.2.7 Reef — vedi anche tracker.ceph.com/issues/48673):
-Un MDS in standby-replay NON pota mai efficacemente la propria cache
-durante il replay. Non e' una questione di configurazione: e' una
-limitazione architetturale nota nel codice di Ceph. In
-MDCache::standby_trim_segment(), l'inode di linkage di una dentry non
-viene invalidato prima della chiamata a trim_lru(), quindi la dentry
-resta "viva" e non trimmabile — la cache cresce in modo quasi monotono
-per tutta la vita del processo, indipendentemente dal volume di scrittura
-che la genera. Alzare mds_log_max_events / mds_log_max_segments o
-ridurre mds_cache_memory_limit NON risolve: governano solo QUANDO
-l'MDS TENTA il trim, non il fatto che il trim stesso fallisca
-silenziosamente sullo standby-replay.
+CASO REALE (cluster rook-ceph, agosto 2026, Ceph 18.2.7 Reef — vedi anche
+tracker.ceph.com/issues/48673): un MDS in standby-replay non riusciva a
+potare la propria cache durante il replay. In
+MDCache::standby_trim_segment() l'inode di linkage di una dentry non veniva
+invalidato prima di trim_lru(), quindi la dentry restava "viva". Su quel
+cluster alzare mds_log_max_events / mds_log_max_segments o ridurre
+mds_cache_memory_limit non risolveva.
+LIMITE DI QUESTA OSSERVAZIONE: vale per quel caso, non per ogni versione. In
+prova su Squid 19.2.3 lo standby-replay ha potato parte della cache (da circa
+557.000 a 442.000 elementi) pur restando sopra mds_cache_memory_limit.
 
 LEZIONE CRITICA SULL'INTERPRETAZIONE DEI DATI (da non ripetere):
 Il gap del journal (wrpos - rdpos) puo' scendere anche mentre la cache
 continua a crescere in modo monotono — sono due metriche indipendenti.
 Il gap misura la velocita' relativa tra scrittura e lettura del journal
 e puo' oscillare in entrambe le direzioni; la cache di uno standby-replay
-non viene invece mai potata per il motivo sopra, quindi cresce comunque.
+puo' continuare a crescere per il motivo sopra.
 Un gap in miglioramento NON implica che il rischio di OOM stia calando.
 Per questo il modulo valuta separatamente le due metriche e non usa MAI
 il gap da solo come proxy dello stato di salute della cache.
@@ -50,6 +47,8 @@ mds_lock_deadlock.py: e' più specifica e la sua conferma (gather_set
 vuoto) è più risolutiva di un'inferenza dal solo volume del backlog.
 """
 
+from ._common import mds_roles, mds_trim_backlog
+
 GIB = 1024**3
 
 
@@ -66,15 +65,11 @@ def _number(value, default=0):
 
 
 KNOWN_BUG_NOTE = (
-    "Se il ruolo standby-replay e' confermato, causa nota: i daemon MDS in "
-    "standby-replay non potano efficacemente "
-    "la cache durante il replay per una limitazione architetturale del "
-    "codice Ceph (dentry con linkage inode non invalidato prima del trim — "
-    "vedi tracker.ceph.com/issues/48673), non per una configurazione "
-    "errata. NON esiste un parametro sicuro (mds_cache_memory_limit, "
-    "mds_log_max_events/segments) che risolva il problema: questi "
-    "governano solo quando l'MDS tenta il trim, non il fatto che il trim "
-    "fallisca silenziosamente sullo standby-replay."
+    "Possibile causa nota: su Reef 18.2.7 un MDS in standby-replay non "
+    "riusciva a potare la cache durante il replay (tracker.ceph.com/issues/48673) "
+    "e cambiare mds_cache_memory_limit o mds_log_max_segments non bastava. Su "
+    "altre versioni il comportamento puo' essere diverso: verificare il trend "
+    "con il modulo MDS CACHE TREND."
 )
 
 
@@ -95,6 +90,8 @@ def analyze(data):
         return result
 
     any_finding = False
+    roles = mds_roles(data)
+    backlog = mds_trim_backlog(data)
 
     for mds_name, perf in sorted(perf_by_mds.items(), key=lambda item: str(item[0])):
         if not isinstance(perf, dict):
@@ -107,19 +104,18 @@ def analyze(data):
         rdpos = _number(mds_log.get("rdpos", 0))
         expos = _number(mds_log.get("expos", 0))
         evtrm = _number(mds_log.get("evtrm", 0))
-        evadd = _number(mds_log.get("evadd", 0))
+        role = roles.get(str(mds_name))
 
         if wrpos == 0:
             continue
 
         gap_gib = max(0, (wrpos - rdpos)) / GIB
         window_gib = max(0, (wrpos - expos)) / GIB
-        trim_ratio = (evtrm / evadd) if evadd > 0 else None
 
-        # evtrm=0 e' compatibile con uno standby-replay, ma non lo dimostra:
-        # un MDS attivo appena partito o con poco traffico puo' avere lo
-        # stesso valore. Il ruolo va confermato con mds_stat/fs status.
-        possible_standby_replay = evtrm == 0 and (evadd == 0 or gap_gib > 1)
+        # Il ruolo viene da 'fs dump'. Solo se manca si ripiega su evtrm=0,
+        # che e' compatibile con uno standby-replay ma non lo dimostra: anche
+        # un MDS attivo appena partito non ha ancora potato nulla.
+        possible_standby_replay = role == "standby-replay" or (role is None and evtrm == 0)
 
         if possible_standby_replay and gap_gib > 5:
             any_finding = True
@@ -127,25 +123,21 @@ def analyze(data):
             # segnale resta un'area di attenzione, non una diagnosi che
             # giustifichi cambiamenti alla configurazione HA.
             result["risk"] = max(result["risk"], 50)
+            certainty = "standby-replay" if role else "possibile standby-replay (RUOLO NON CONFERMATO, evtrm=0)"
             result["messages"].append(
-                f"[{mds_name}] possibile standby-replay (RUOLO NON CONFERMATO da "
-                f"questi dati): evtrm=0 (nessun trim osservato), gap journal "
-                f"{gap_gib:.1f} GiB, finestra non scaduta {window_gib:.1f} GiB. "
-                f"evtrm=0 puo' anche appartenere a un MDS attivo appena partito o "
-                f"con poco traffico: non usare questo segnale da solo per "
-                f"decisioni di configurazione."
+                f"[{mds_name}] {certainty}: gap journal {gap_gib:.1f} GiB, "
+                f"finestra non scaduta {window_gib:.1f} GiB. Il daemon legge il "
+                f"journal molto dietro all'attivo: un failover sarebbe lento."
             )
-            result["suggestions"].append(
-                f"[{mds_name}] Confermare il ruolo con 'ceph mds stat' / 'ceph fs "
-                f"status' e verificare il trend della cache (modulo MDS CACHE "
-                f"TREND) prima di qualsiasi azione."
-            )
+            if not role:
+                result["suggestions"].append(
+                    f"[{mds_name}] Confermare il ruolo con 'ceph fs status' prima di qualsiasi azione."
+                )
             result["suggestions"].append(f"[{mds_name}] {KNOWN_BUG_NOTE}")
             result["suggestions"].append(
                 f"[{mds_name}] NON disattivare lo standby-replay/activeStandby "
-                f"solo per evtrm=0: se il daemon non e' in standby-replay si "
-                f"riduce l'HA senza risolvere nulla. Verificare anche il modulo "
-                f"MDS LOCK DEADLOCK per cause diverse dal trim."
+                f"solo per questo segnale: si riduce l'HA. Verificare prima il "
+                f"modulo MDS LOCK DEADLOCK per cause diverse dal trim."
             )
             result["suggestions"].append(
                 f"[{mds_name}] NON affidarsi al solo gap del journal per "
@@ -156,20 +148,18 @@ def analyze(data):
                 f"storico multi-snapshot)."
             )
 
-        elif not possible_standby_replay and trim_ratio is not None and trim_ratio < 0.7:
+        if str(mds_name) in backlog and role != "standby-replay":
             any_finding = True
-            result["risk"] = max(result["risk"], 50)
+            segments, threshold = backlog[str(mds_name)]
+            result["risk"] = max(result["risk"], 50 if segments > threshold * 2 else 30)
             result["messages"].append(
-                f"[{mds_name}] trim ratio cumulativo basso ({trim_ratio:.0%}, "
-                f"evtrm/evadd dalla partenza del daemon): possibile causa "
-                f"esterna che rallenta l'expire del journal (es. snapshot "
-                f"pendenti, backend storage lento). Non e' una misura della "
-                f"finestra recente e non dimostra da solo un peggioramento attuale."
+                f"[{mds_name}] trim del journal in ritardo: {segments} segmenti, "
+                f"soglia di MDS_TRIM {threshold} (mds_log_max_segments x mds_log_warn_factor)"
             )
             result["suggestions"].append(
-                f"[{mds_name}] Confrontare due perf dump successivi e verificare "
-                f"snapshot pendenti od operazioni di lungo periodo; se compaiono "
-                f"richieste bloccate, dare priorita' al modulo MDS LOCK DEADLOCK."
+                f"[{mds_name}] Verificare la latenza del pool metadati e le "
+                f"richieste bloccate; se ce ne sono, dare priorita' al modulo "
+                f"MDS LOCK DEADLOCK."
             )
 
     if not any_finding:

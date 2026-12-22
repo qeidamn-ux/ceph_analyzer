@@ -33,7 +33,8 @@ def analyze(data):
 
         # Cerchiamo client.admin o utenti k8s/csi (CephFS)
         if any(x in entity for x in ["k8s", "csi", "client.admin"]):
-            found_k8s = True
+            # client.admin esiste sempre: da solo non e' un utente CSI
+            found_k8s = found_k8s or "admin" not in entity
             caps = entry.get("caps", {})
             caps = caps if isinstance(caps, dict) else {}
             mds_cap = caps.get("mds", "")

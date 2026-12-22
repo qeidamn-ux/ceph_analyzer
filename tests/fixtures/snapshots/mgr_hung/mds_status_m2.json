@@ -1,0 +1,1 @@
+{"cluster_fsid":"00000000-1111-2222-3333-444444444444","whoami":0,"id":4338,"want_state":"up:active","state":"up:active","fs_name":"myfs","rank_uptime":398.671344666,"mdsmap_epoch":26,"osdmap_epoch":48,"osdmap_epoch_barrier":48,"uptime":403.378339332}

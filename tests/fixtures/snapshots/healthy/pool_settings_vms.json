@@ -1,0 +1,1 @@
+{"pool":"vms","pool_id":4,"size":3,"min_size":2,"pg_num":16,"pgp_num":16,"crush_rule":"replicated_rule","hashpspool":true,"nodelete":false,"nopgchange":false,"nosizechange":false,"write_fadvise_dontneed":false,"noscrub":false,"nodeep-scrub":false,"use_gmt_hitset":true,"fast_read":0,"pg_autoscale_mode":"on","eio":false,"bulk":false,"pool_name":"vms"}

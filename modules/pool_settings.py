@@ -4,25 +4,7 @@ Consuma pool_settings_*.json (Fase 2): completa pool.py e capacity.py
 verificando scrub, coerenza pg_num/pgp_num e coerenza con pool_detail.
 """
 
-from ._common import as_dict, as_list, as_number
-
-TRUE_VALUES = {"1", "true", "yes", "on"}
-
-
-def _truthy(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in TRUE_VALUES
-    return as_number(value) != 0
-
-
-def _settings(payload):
-    for key in ("settings", "pool_settings", "values"):
-        nested = payload.get(key)
-        if isinstance(nested, dict):
-            return nested
-    return payload
+from ._common import as_dict, as_list, as_number, pool_scrub_flags
 
 
 def analyze(data):
@@ -50,20 +32,25 @@ def analyze(data):
         payload = as_dict(payload)
         name = payload.get("pool_name", file_key)
         name = str(name)
-        cfg = _settings(payload)
+        cfg = payload
 
         pg_num = int(as_number(cfg.get("pg_num")))
         pgp_num = int(as_number(cfg.get("pgp_num")))
         if pg_num and pgp_num and pgp_num < pg_num:
-            result["risk"] += 15
-            result["messages"].append(f"Pool '{name}': pgp_num ({pgp_num}) inferiore a pg_num ({pg_num})")
-            result["suggestions"].append(f"Allineare pgp_num a pg_num sul pool {name} per usare i nuovi PG")
+            # Da Nautilus pgp_num insegue pg_num a piccoli passi: conta solo se
+            # anche l'obiettivo (pg_placement_num_target) e' rimasto indietro.
+            target = as_number(as_dict(declared.get(name)).get("pg_placement_num_target"))
+            if target >= pg_num:
+                result["messages"].append(f"Pool '{name}': divisione dei PG in corso ({pgp_num} -> {pg_num})")
+            else:
+                result["risk"] += 15
+                result["messages"].append(f"Pool '{name}': pgp_num ({pgp_num}) inferiore a pg_num ({pg_num})")
+                result["suggestions"].append(f"Allineare pgp_num a pg_num sul pool {name} per usare i nuovi PG")
 
-        for flag in ("noscrub", "nodeep_scrub"):
-            if _truthy(cfg.get(flag)):
-                result["risk"] += 20
-                result["messages"].append(f"Pool '{name}': {flag} attivo (scrub disattivato)")
-                result["suggestions"].append(f"Verificare perche' lo scrub e' disattivato sul pool {name}")
+        for flag in pool_scrub_flags(cfg):
+            result["risk"] += 20
+            result["messages"].append(f"Pool '{name}': {flag} attivo (scrub disattivato)")
+            result["suggestions"].append(f"Verificare perche' lo scrub e' disattivato sul pool {name}")
 
         profile = cfg.get("erasure_code_profile")
         if isinstance(profile, str) and profile and profile != "default":

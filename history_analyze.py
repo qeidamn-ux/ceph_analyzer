@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from core.paths import default_export_file, default_history_dir
+from modules._common import new_crashes
 
 # Default risolto in base al layout (checkout sorgente, CWD o
 # CEPH_ANALYZER_DATA_ROOT); --history-dir lo sovrascrive.
@@ -253,7 +254,7 @@ def extract_metrics(snapshot_dir: Path) -> dict[str, Any]:
     # Crash
     crash_ls = load_json(snapshot_dir / "crash.json")
     if isinstance(crash_ls, list):
-        metrics["crash_count"] = len(crash_ls)
+        metrics["crash_count"] = len(new_crashes(crash_ls))
 
     return metrics
 

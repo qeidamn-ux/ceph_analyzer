@@ -7,7 +7,7 @@ scheduling/processo MON (R8/R9).
 
 from ._common import as_dict, as_list, as_number
 
-SKEW_THRESHOLD = 0.1  # secondi
+SKEW_THRESHOLD = 0.05  # secondi, default di mon_clock_drift_allowed
 
 OFFSET_KEYS = ("offset", "clock_offset", "skew", "delta")
 
@@ -107,13 +107,15 @@ def analyze(data):
             result["suggestions"].append("Verificare quale dei due snapshot e' piu' recente prima di agire sui MON")
 
     skew = any(abs(value) > SKEW_THRESHOLD for _, value in offsets)
+    if quorum_ok and skew and len(quorum) < total_mons:
+        result["messages"].append("Monitor fuori quorum con clock skew: causa tempo plausibile (R7)")
     if not quorum_ok and required and skew:
         result["messages"].append("Quorum incompleto con clock skew: causa tempo plausibile (R7)")
     elif not quorum_ok and required:
         pods = as_list(as_dict(data.get("mon_pods_k8s")).get("items"), ("items",))
         pending = [p for p in pods if isinstance(p, dict) and as_dict(p.get("status")).get("phase") == "Pending"]
         if pending:
-            result["messages"].append("Pod MON Pending senza skew: verificare scheduling/processo/store MON (R8/R9)")
+            result["messages"].append("Pod MON Pending senza skew: verificare scheduling e nodo (R8/R9)")
 
     if result["risk"] == 0:
         result["messages"].append("Nessuna anomalia di clock o quorum rilevata")

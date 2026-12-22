@@ -30,6 +30,13 @@
 #   - manifest con timestamp_utc, health_prev/health_now e sample_interval;
 #   - SAMPLE_INTERVAL opzionale: secondo campione di osd_perf per distinguere
 #     un picco transitorio da un degrado progressivo (0 = disattivato).
+#
+# CHANGELOG correzioni 2026-12-22 (dettagli in CHANGELOG.md):
+#   - segreti rimossi da TUTTI i file, non solo da auth.json;
+#   - quorum MON perso: raccolta ridotta dai socket locali invece di uscire;
+#   - MGR assente: i comandi che dipendono da lui si saltano, non si aspettano;
+#   - crash ls-new al posto di crash ls (esclude i crash archiviati);
+#   - SOLO_SE_LEADER funziona anche su Rook e con nomi MON diversi dall'host.
 # ==============================================================================
 set -euo pipefail
 
@@ -52,6 +59,11 @@ SCP_TIMEOUT="${SCP_TIMEOUT:-120}"
 # Secondo campione di 'osd perf' dopo N secondi. 0 disattiva il campione
 # (comportamento predefinito, identico alle release precedenti).
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-0}"
+
+# Durata massima della raccolta in secondi: superata, i comandi rimanenti si
+# saltano e lo snapshot parziale viene comunque pubblicato. 0 = nessun limite.
+MAX_RUNTIME="${MAX_RUNTIME:-1200}"
+[[ "$MAX_RUNTIME" =~ ^[0-9]+$ ]] || MAX_RUNTIME=1200
 
 # Esito di ogni comando, usato per manifest.json.
 declare -A CMD_RESULTS=()
@@ -171,7 +183,7 @@ COLLECT_CMDS=(
     "versions.json|versions"
     "config_dump.json|config dump"
     "balancer.json|balancer status"
-    "crash.json|crash ls"
+    "crash.json|crash ls-new"
 
     "#Capacity (per-pool)"
     "df_detail.json|df detail"
@@ -195,7 +207,6 @@ COLLECT_CMDS=(
     "crush_rule_dump.json|osd crush rule dump"
     "crush_class_ls.json|osd crush class ls"
     "device_class.json|osd crush tree --show-shadow"
-    "ec_profiles.json|osd erasure-code-profile ls"
 
     "#Hardware / Devices"
     "osd_metadata.json|osd metadata"
@@ -212,7 +223,6 @@ COLLECT_CMDS=(
     "fs_status.json|fs status"
     "fs_ls.json|fs ls"
     "mds_stat.json|mds stat"
-    "mds_dump.json|mds dump"
     "fs_dump.json|fs dump"
 
     # 'nfs cluster ls' richiede il modulo mgr 'nfs' attivo;
@@ -226,6 +236,18 @@ COLLECT_CMDS=(
     "#Logs"
     "ceph_log.json|log last 2000"
 )
+
+# File prodotti da comandi che risponde il MGR, non i MON: senza MGR attivo
+# restano appesi fino al timeout.
+MGR_FILES=" balancer.json crash.json pool_autoscale.json pool_stats.json osd_df.json
+ osd_df_tree.json pg_stat.json pg_dump.json pg_dump_stuck.json osd_perf.json
+ osd_perf_sample2.json osd_blocked_ops.json device_ls.json orch_ls.json
+ orch_host_ls.json orch_ps.json fs_status.json nfs_cluster_ls.json progress.json "
+MGR_AVAILABLE=1
+MGR_TIMEOUTS=0
+MON_TIMEOUTS=0
+# Diventa 1 quando i MON non hanno quorum: vedi collect_without_quorum.
+NO_QUORUM=0
 
 run_timeout() {
     # Primo argomento: secondi. Se timeout non esiste si esegue il comando
@@ -284,16 +306,107 @@ detect_ceph() {
         if [[ -n "$CID" ]] && ceph_cmd_works docker exec "$CID" ceph; then CEPH_CMD=("docker" "exec" "$CID" "ceph"); return 0; fi
     fi
 
+    # Nessun metodo risponde a 'fsid'. Se un MON gira qui (o in Rook) il suo
+    # socket locale risponde anche senza quorum: e' il momento in cui i dati
+    # servono di piu', non quello in cui uscire a mani vuote.
+    if find_mon_sockets; then
+        NO_QUORUM=1
+        return 0
+    fi
+
     echo "ERRORE: Ambiente Ceph non rilevato o senza accesso admin ('ceph fsid' fallito con ogni metodo)."
     echo "  Su cephadm eseguire collect.sh su un host con label _admin (keyring client.admin in /etc/ceph)."
     echo "  Metodi provati: ceph binario, cephadm, kubectl+rook-ceph-tools (ns=$ROOK_NAMESPACE), podman, docker"
+    echo "  Nessun socket MON leggibile su questo host: se il quorum e' perso, eseguire da root su un host MON."
     exit 1
 }
 
+# Elenco "nome|tipo|riferimento" dei MON raggiungibili senza passare dal quorum.
+MON_SOCKETS=()
+
+mon_status_from() {
+    # Stampa il mon_status JSON di una voce di MON_SOCKETS.
+    local kind="$1" ref="$2"
+    case "$kind" in
+        socket) run_timeout "$CMD_TIMEOUT" ceph --admin-daemon "$ref" mon_status ;;
+        cephadm) run_timeout "$CMD_TIMEOUT" cephadm enter --name "$ref" -- ceph daemon "$ref" mon_status ;;
+        # /run/ceph del pod e' una cartella dell'host: puo' contenere socket di
+        # MON che non girano piu', quindi si cerca quello del MON richiesto.
+        pod) run_timeout "$CMD_TIMEOUT" kubectl exec -n "$ROOK_NAMESPACE" "${ref#*/}" -c mon -- \
+            ceph --admin-daemon "/run/ceph/ceph-mon.${ref%%/*}.asok" mon_status ;;
+    esac
+}
+
+probe_mon_sockets() {
+    # Aggiunge a MON_SOCKETS le voci che rispondono senza quorum. Ritorna 2 se
+    # un MON dichiara che il quorum c'e'.
+    local entry name kind ref in_quorum
+    for entry in "$@"; do
+        IFS='|' read -r name kind ref <<< "$entry"
+        in_quorum=$(mon_status_from "$kind" "$ref" 2>/dev/null | python3 -c \
+          "import json,sys
+try:
+    print(len(json.load(sys.stdin)['quorum']))
+except Exception:
+    pass" 2>/dev/null || true)
+        [[ -n "$in_quorum" ]] || continue
+        if ((in_quorum > 0)); then
+            # Il quorum c'e': se 'ceph fsid' non risponde manca il keyring.
+            echo "Il MON $name dichiara un quorum di $in_quorum: il problema e' l'accesso client.admin."
+            MON_SOCKETS=()
+            return 2
+        fi
+        MON_SOCKETS+=("$entry")
+    done
+}
+
+find_mon_sockets() {
+    local path name entry pods found=()
+    if command -v ceph >/dev/null 2>&1; then
+        for path in /var/run/ceph/ceph-mon.*.asok /var/run/ceph/*/ceph-mon.*.asok; do
+            [[ -S "$path" ]] || continue
+            name="${path##*/ceph-mon.}"
+            found+=("${name%.asok}|socket|$path")
+        done
+    elif command -v cephadm >/dev/null 2>&1; then
+        for path in /var/run/ceph/*/ceph-mon.*.asok; do
+            [[ -S "$path" ]] || continue
+            name="${path##*/ceph-mon.}"
+            name="${name%.asok}"
+            found+=("$name|cephadm|mon.$name")
+        done
+    fi
+    if ((${#found[@]})); then
+        probe_mon_sockets "${found[@]}" || return 1
+    fi
+    # I socket locali possono essere resti di MON non piu' in esecuzione: se
+    # nessuno risponde si prova comunque Rook.
+    if ((${#MON_SOCKETS[@]} == 0)) && command -v kubectl >/dev/null 2>&1; then
+        found=()
+        pods=$(run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mon \
+            --field-selector status.phase=Running \
+            -o 'jsonpath={range .items[*]}{.metadata.labels.ceph_daemon_id}/{.metadata.name}{"\n"}{end}' \
+            2>/dev/null || true)
+        while IFS= read -r entry; do
+            [[ "$entry" == ?*/?* ]] && found+=("${entry%%/*}|pod|$entry")
+        done <<< "$pods"
+        if ((${#found[@]})); then
+            probe_mon_sockets "${found[@]}" || return 1
+        fi
+    fi
+    ((${#MON_SOCKETS[@]})) || return 1
+    # Serve solo a far riconoscere l'ambiente ad analyze.py e ai passi successivi.
+    if [[ "${MON_SOCKETS[0]}" == *"|pod|"* ]]; then
+        CEPH_CMD=("kubectl" "exec" "-n" "$ROOK_NAMESPACE" "deploy/rook-ceph-tools" "--" "ceph")
+    else
+        CEPH_CMD=("ceph")
+    fi
+}
+
 leader_check() {
-    # Esce (0) se questo host non e' il leader del quorum MON.
+    # Esce (0) se questo host non ospita il leader del quorum MON.
     [[ "$SOLO_SE_LEADER" == "1" ]] || return 0
-    local leader me
+    local leader me leader_host
     leader=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" quorum_status -f json 2>/dev/null | python3 -c \
       "import json,sys
 try:
@@ -305,16 +418,56 @@ except Exception:
         echo "WARN: leader del quorum non leggibile, raccolta eseguita comunque su $me"
         return 0
     fi
+    # Il nome del MON coincide con l'host solo su cephadm. Su Rook i MON si
+    # chiamano a, b, c: confrontarli con l'host saltava la raccolta ovunque.
+    leader_host="$leader"
     if [[ "$leader" != "$me" ]]; then
-        echo "SKIP: SOLO_SE_LEADER=1 e il leader del quorum e' $leader (questo host: $me)"
+        if [[ "${CEPH_CMD[0]}" == "kubectl" ]]; then
+            leader_host=$(run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" \
+                -l "app=rook-ceph-mon,ceph_daemon_id=$leader" \
+                -o 'jsonpath={.items[0].spec.nodeName}' 2>/dev/null || true)
+            if [[ -z "$leader_host" ]]; then
+                echo "WARN: nodo del MON leader '$leader' non leggibile, raccolta eseguita comunque su $me"
+                return 0
+            fi
+        else
+            leader_host=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" mon metadata "$leader" -f json 2>/dev/null | \
+                python3 -c "import json,sys
+try:
+    print(json.load(sys.stdin).get('hostname', ''))
+except Exception:
+    pass" 2>/dev/null || true)
+            leader_host="${leader_host:-$leader}"
+        fi
+    fi
+    if [[ "${leader_host%%.*}" != "$me" ]]; then
+        echo "SKIP: SOLO_SE_LEADER=1 e il leader del quorum e' $leader su $leader_host (questo host: $me)"
         exit 0
     fi
     echo "Leader del quorum: $me (SOLO_SE_LEADER=1)"
 }
 
+check_mgr() {
+    # 'mgr stat' lo risponde il MON: dice se il MGR c'e' senza aspettarlo.
+    local available
+    available=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" mgr stat -f json 2>/dev/null | python3 -c \
+      "import json,sys
+try:
+    print(json.load(sys.stdin).get('available', ''))
+except Exception:
+    pass" 2>/dev/null || true)
+    if [[ "$available" == "False" ]]; then
+        MGR_AVAILABLE=0
+        echo "WARN: nessun MGR attivo, salto i comandi che dipendono da lui"
+    fi
+}
+
 if [[ "$MODE" == "online" ]]; then
     detect_ceph
-    leader_check
+    if ((NO_QUORUM == 0)); then
+        leader_check
+        check_mgr
+    fi
     CMD_STR="${CEPH_CMD[*]}"
 else
     CEPH_CMD=("ceph")
@@ -333,6 +486,10 @@ valid_json() {
     # Un file vuoto non e' JSON valido: va scartato come output assente.
     [[ -s "$1" ]] || return 1
     python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null
+}
+
+deadline_reached() {
+    ((MAX_RUNTIME > 0 && SECONDS > MAX_RUNTIME))
 }
 
 safe_filename_part() {
@@ -366,8 +523,34 @@ run_json_output() {
     local warn_detail="$2"
     shift 2
     local tmpfile="$OUT_DIR/.${outfile}.tmp"
+    local needs_mgr=0 rc=0
+    [[ "$MGR_FILES" == *[[:space:]]"$outfile"[[:space:]]* || "$outfile" == subvolgroup_* ]] && needs_mgr=1
+    if deadline_reached; then
+        echo "SKIP $outfile (superato MAX_RUNTIME=${MAX_RUNTIME}s)"
+        record_result "$outfile" "skipped_deadline"
+        return 0
+    fi
+    if ((NO_QUORUM)) && [[ "$outfile" != mon_status_* && "$outfile" != *_k8s.json ]]; then
+        record_result "$outfile" "skipped_no_quorum"
+        return 0
+    fi
+    if ((needs_mgr && MGR_AVAILABLE == 0)); then
+        echo "SKIP $outfile (nessun MGR attivo)"
+        record_result "$outfile" "skipped_no_mgr"
+        return 0
+    fi
     rm -f -- "$tmpfile"
-    if "$@" > "$tmpfile" 2>/dev/null; then
+    "$@" > "$tmpfile" 2>/dev/null || rc=$?
+    if ((needs_mgr)); then
+        # 124 = timeout. Un MGR vivo per i MON ma bloccato farebbe scadere
+        # ogni comando: dopo due di fila lo si considera assente.
+        if ((rc == 124)); then MGR_TIMEOUTS=$((MGR_TIMEOUTS + 1)); else MGR_TIMEOUTS=0; fi
+        if ((MGR_TIMEOUTS >= 2)); then
+            MGR_AVAILABLE=0
+            echo "WARN: il MGR non risponde (2 timeout di fila), salto i comandi che dipendono da lui"
+        fi
+    fi
+    if ((rc == 0)); then
         publish_json_output "$outfile" "$tmpfile"
     else
         # comando fallito: nessun output parziale (nemmeno JSON valido) resta
@@ -375,10 +558,38 @@ run_json_output() {
         echo "WARN $outfile ($warn_detail)"
         record_result "$outfile" "warn"
     fi
+    if [[ "${asks_mon:-0}" == "1" ]] && ((needs_mgr == 0)); then
+        if ((rc == 124)); then MON_TIMEOUTS=$((MON_TIMEOUTS + 1)); else MON_TIMEOUTS=0; fi
+        ((MON_TIMEOUTS != 2)) || check_quorum_lost
+    fi
+}
+
+check_quorum_lost() {
+    # Due timeout di fila su comandi a cui rispondono i MON: il quorum puo'
+    # essersi perso a raccolta iniziata. Lo dice il socket locale; senza
+    # socket si continua (rete lenta, host senza MON).
+    local saved=("${CEPH_CMD[@]}")
+    if find_mon_sockets; then
+        NO_QUORUM=1
+        echo "WARN: quorum MON perso durante la raccolta, salto i comandi verso il cluster"
+        collect_mon_sockets
+    fi
+    CEPH_CMD=("${saved[@]}")
+}
+
+collect_mon_sockets() {
+    local entry name kind ref
+    for entry in "${MON_SOCKETS[@]}"; do
+        IFS='|' read -r name kind ref <<< "$entry"
+        run_json_output "mon_status_$(safe_filename_part "$name").json" "socket del MON non leggibile" \
+            mon_status_from "$kind" "$ref"
+    done
 }
 
 run_cmd() {
-    local outfile="$1"; shift
+    # asks_mon e' letta da run_json_output (scope dinamico di bash).
+    # shellcheck disable=SC2034
+    local outfile="$1" asks_mon=1; shift
     run_json_output "$outfile" "errore o timeout ${CMD_TIMEOUT}s ignorato" \
         run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" "$@" -f json
 }
@@ -418,70 +629,116 @@ refresh_latest_link() {
     ln -s "history/$1" "$LATEST_LINK"
 }
 
-sanitize_auth_file() {
-    # 'ceph auth ls -f json' include la chiave segreta in campo 'key'.
-    # Il report usa solo entity/caps, quindi possiamo rimuovere i segreti
-    # prima che lo snapshot venga tar-izzato e spedito via SCP.
-    local auth_file="$OUT_DIR/auth.json"
-    [[ -s "$auth_file" ]] || return 0
-    local auth_tmp="$OUT_DIR/.auth.json.tmp"
-    rm -f -- "$auth_tmp"
-
-    if ! python3 - "$auth_file" "$auth_tmp" <<'PY'
+sanitize_snapshot() {
+    # Toglie i segreti da ogni file prima che lo snapshot diventi visibile e
+    # venga spedito. Prima si puliva solo auth.json, ma 'config dump' riporta
+    # in chiaro le password (es. rgw_keystone_admin_password) e il log di
+    # audit i comandi che le impostano. Un file non pulibile viene eliminato.
+    local failed name
+    if ! failed=$(python3 - "$OUT_DIR" <<'PY'
 import json
+import os
+import re
 import sys
 
-SENSITIVE = {
-    "key", "keyring", "secret", "token", "password", "passphrase",
-    "private_key", "api_key",
-}
+REDACTED = "<redacted>"
+# Parola intera dentro un nome: 'smtp_password' si', 'monkey' no. Nel dubbio si
+# toglie: l'analyzer usa i nomi delle opzioni, non questi valori.
+NAME = re.compile(
+    r"(^|[^a-z0-9])(pass(word|wd|phrase)?|secrets?|tokens?|credentials?|keyring|private_?key|api_?key"
+    r"|access_?key|secret_?key|encryption_keys?|unlock_?key|jwt)([^a-z0-9]|$)",
+    re.I,
+)
+CEPH_KEY = re.compile(r"\bAQ[A-Za-z0-9+/]{36}==")
+URL_CREDENTIALS = re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^\s/:@\"']+:[^\s/@\"']+@", re.I)
+# Nel testo libero: password=xxx, --secret-key xxx, "secret": "xxx".
+INLINE = re.compile(
+    r"((?:pass(?:word|wd|phrase)|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key)"
+    r"[\"']?\s*(?:[:=]\s*|\s)[\"']?)([^\s\"',}\]]+)",
+    re.I,
+)
+# Audit log: {"prefix": "config set", "name": "rgw_..._password", "value": "xxx"}
+# e {"prefix": "config-key set", "key": "...", "val": "xxx"}.
+NAME_VALUE = re.compile(r"(\"(?:name|key)\"\s*:\s*\"([^\"]+)\"[^{}]*?\"val(?:ue)?\"\s*:\s*\")((?:[^\"\\\\]|\\\\.)*)")
 
 
-def scrub(value):
+def scrub_text(text, free_text):
+    text = CEPH_KEY.sub(REDACTED, text)
+    text = URL_CREDENTIALS.sub(r"\1" + REDACTED + "@", text)
+    if free_text:
+        text = NAME_VALUE.sub(lambda m: m.group(1) + (REDACTED if NAME.search(m.group(2)) else m.group(3)), text)
+        text = INLINE.sub(r"\1" + REDACTED, text)
+    return text
+
+
+def scrub(value, is_auth=False, free_text=False):
     if isinstance(value, dict):
-        return {
-            name: ("<redacted>" if str(name).lower() in SENSITIVE else scrub(item))
-            for name, item in value.items()
-        }
+        # {"name": "rgw_keystone_admin_password", "value": "xxx"}: config dump,
+        # variabili d'ambiente dei pod.
+        secret_entry = isinstance(value.get("name"), str) and NAME.search(value["name"])
+        result = {}
+        for key, item in value.items():
+            secret = NAME.search(str(key)) or (is_auth and key == "key") or (secret_entry and key == "value")
+            if secret and isinstance(item, str) and item:
+                result[key] = REDACTED
+            else:
+                # 'message' (log, eventi, health) e' testo libero; altrove una
+                # frase come "token bucket" non va toccata.
+                result[key] = scrub(item, is_auth, free_text or key in ("message", "cmd", "args", "command"))
+        return result
     if isinstance(value, list):
-        return [scrub(item) for item in value]
+        return [scrub(item, is_auth, free_text) for item in value]
+    if isinstance(value, str):
+        return scrub_text(value, free_text)
     return value
 
 
-path = sys.argv[1]
-out_path = sys.argv[2]
-try:
-    with open(path) as handle:
-        payload = json.load(handle)
-except (OSError, ValueError) as exc:
-    # Se non e' JSON valido non possiamo garantire che non contenga segreti:
-    # lo sostituiamo con un documento sicuro e vuoto.
-    print(f"WARN auth.json non analizzabile ({exc}), contenuto rimosso", file=sys.stderr)
-    payload = {"auth_dump": []}
+def replace(path, text):
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".redact")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
 
-with open(out_path, "w") as handle:
-    json.dump(scrub(payload), handle)
+
+directory = sys.argv[1]
+for name in sorted(os.listdir(directory)):
+    path = os.path.join(directory, name)
+    if name.startswith(".") or not os.path.isfile(path):
+        continue
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        if name.endswith(".json"):
+            payload = json.loads(text)
+            cleaned = scrub(payload, is_auth=name == "auth.json")
+            if cleaned != payload:
+                replace(path, json.dumps(cleaned))
+        else:
+            cleaned = scrub_text(text, True)
+            if cleaned != text:
+                replace(path, cleaned)
+    except (OSError, ValueError, RecursionError):
+        os.unlink(path)
+        print(name)
 PY
-    then
-        rm -f -- "$auth_tmp" "$auth_file"
-        echo "WARN auth.json (redazione fallita, file rimosso)"
-        record_result "auth.json" "warn"
-        return 0
+    ); then
+        # Senza la certezza che i segreti siano stati tolti non si pubblica.
+        echo "ERRORE: redazione dei segreti fallita, snapshot scartato"
+        exit 1
     fi
-    if ! valid_json "$auth_tmp"; then
-        rm -f -- "$auth_tmp" "$auth_file"
-        echo "WARN auth.json (redazione non valida, file rimosso)"
-        record_result "auth.json" "invalid_json"
-        return 0
-    fi
-    mv -f -- "$auth_tmp" "$auth_file"
-    echo "OK  auth.json (segreti redatti)"
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        echo "WARN $name (redazione non riuscita, file rimosso)"
+        record_result "$name" "redaction_failed"
+    done <<< "$failed"
+    echo "OK  segreti rimossi da tutti i file"
 }
 
 collect_pool_settings() {
     # 'osd pool get <pool> all' e' supportato da Reef/Squid. Un pool con
     # nome contenente caratteri speciali viene salvato con un nome file
     # sanitizzato; il nome reale resta dentro il JSON come 'pool_name'.
+    ((NO_QUORUM == 0)) || return 0
     local pool_file="$OUT_DIR/pool_detail.json"
     [[ -s "$pool_file" ]] || return 0
 
@@ -517,6 +774,11 @@ PY
         tmpfile="$OUT_DIR/.${outfile}.tmp"
         local processed_tmp="$OUT_DIR/.${outfile}.proc.tmp"
         rm -f -- "$tmpfile" "$processed_tmp"
+        if deadline_reached; then
+            echo "SKIP $outfile (superato MAX_RUNTIME=${MAX_RUNTIME}s)"
+            record_result "$outfile" "skipped_deadline"
+            continue
+        fi
 
         if run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" osd pool get "$pool" all -f json \
             > "$tmpfile" 2>/dev/null; then
@@ -567,6 +829,9 @@ collect_perf_sample() {
     if [[ ! "$SAMPLE_INTERVAL" =~ ^[0-9]+$ ]] || (( SAMPLE_INTERVAL == 0 )); then
         return 0
     fi
+    if ((MGR_AVAILABLE == 0 || NO_QUORUM)) || deadline_reached; then
+        return 0
+    fi
     echo ""
     echo "[ Secondo campione osd_perf tra ${SAMPLE_INTERVAL}s ]"
     run_timeout "$((SAMPLE_INTERVAL + 5))" sleep "$SAMPLE_INTERVAL" || true
@@ -587,7 +852,7 @@ write_manifest() {
     export COLLECT_RESULTS
 
     python3 - "$OUT_DIR" "$TIMESTAMP" "$CMD_STR" "$manifest" \
-        "$LATEST_LINK/status.json" "$SAMPLE_INTERVAL" <<'PY'
+        "$LATEST_LINK/status.json" "$SAMPLE_INTERVAL" "$NO_QUORUM" "$SECONDS" "$MGR_AVAILABLE" <<'PY'
 import datetime
 import hashlib
 import json
@@ -595,6 +860,7 @@ import os
 import sys
 
 out_dir, timestamp, ceph_cmd, manifest_path, prev_health_file, sample_interval = sys.argv[1:7]
+no_quorum, elapsed, mgr_available = sys.argv[7:10]
 
 commands = {}
 for line in os.environ.get("COLLECT_RESULTS", "").splitlines():
@@ -662,10 +928,14 @@ manifest = {
     "sample_interval_seconds": interval_seconds,
     "ceph_command": ceph_cmd,
     "ceph_version": ceph_version,
+    "no_quorum": no_quorum == "1",
+    # None senza quorum: non lo si puo' sapere.
+    "mgr_responding": None if no_quorum == "1" else mgr_available == "1",
+    "duration_seconds": int(elapsed),
     "commands": commands,
     "files": files,
     "notes": (
-        "auth.json redatto; checksum dell'archivio nel file .sha256 sidecar; "
+        "segreti rimossi da tutti i file; checksum dell'archivio nel file .sha256 sidecar; "
         "health_prev letto dal link latest_run prima dell'aggiornamento"
     ),
 }
@@ -738,7 +1008,30 @@ package_and_send() {
 # perché i nomi file dipendono dai filesystem/daemon effettivamente presenti,
 # non sono statici come nel resto della lista)
 # ------------------------------------------------------------------------------
+mds_daemons() {
+    # Nomi dei demoni MDS assegnati al filesystem $1; $2 = all | active.
+    [[ -s "$OUT_DIR/fs_dump.json" ]] || return 0
+    python3 - "$OUT_DIR/fs_dump.json" "$1" "$2" <<'PY' || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1]) as handle:
+        filesystems = json.load(handle).get("filesystems", [])
+    for filesystem in filesystems:
+        mdsmap = filesystem.get("mdsmap", {})
+        if mdsmap.get("fs_name") != sys.argv[2]:
+            continue
+        for daemon in mdsmap.get("info", {}).values():
+            if sys.argv[3] == "all" or daemon.get("state") == "up:active":
+                print(daemon["name"])
+except (OSError, ValueError, AttributeError, KeyError, TypeError):
+    pass
+PY
+}
+
 collect_mds_per_fs_data() {
+    ((NO_QUORUM == 0)) || return 0
     echo ""
     echo "[ MDS Damage / Subvolume Integrity / Replay Lag ]"
 
@@ -763,14 +1056,8 @@ except Exception:
         run_json_output "$outfile" "errore o timeout ignorato" \
             run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" fs subvolumegroup ls "$fs" -f json
 
-        MDS_DAEMONS=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" fs status "$fs" -f json 2>/dev/null | python3 -c \
-          "import json,sys
-try:
-    data=json.load(sys.stdin)
-    names=[m.get('name') for m in data.get('mdsmap', []) if m.get('name')]
-    print('\n'.join(names))
-except Exception:
-    pass" 2>/dev/null || true)
+        # Demoni dal 'fs dump' (risposto dai MON): 'fs status' richiede il MGR.
+        MDS_DAEMONS=$(mds_daemons "$fs" all)
 
         while IFS= read -r mds_daemon; do
             [[ -n "$mds_daemon" ]] || continue
@@ -779,6 +1066,11 @@ except Exception:
             run_json_output "$outfile" "errore o timeout ignorato" \
                 run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" perf dump -f json
 
+            # uptime del processo: distingue la crescita della cache da un riavvio
+            outfile="mds_status_${safe_daemon}.json"
+            run_json_output "$outfile" "errore o timeout ignorato" \
+                run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" status -f json
+
             outfile="mds_cache_status_${safe_daemon}.json"
             run_json_output "$outfile" "errore o timeout ignorato" \
                 run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" tell "mds.${mds_daemon}" cache status -f json
@@ -786,15 +1078,7 @@ except Exception:
 
         # session ls: solo sul/i daemon ATTIVO/I (lo standby-replay non
         # gestisce sessioni client proprie)
-        ACTIVE_MDS_DAEMONS=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" fs status "$fs" -f json 2>/dev/null | python3 -c \
-          "import json,sys
-try:
-    data=json.load(sys.stdin)
-    names=[m.get('name') for m in data.get('mdsmap', [])
-           if m.get('name') and m.get('state','')=='active']
-    print('\n'.join(names))
-except Exception:
-    pass" 2>/dev/null || true)
+        ACTIVE_MDS_DAEMONS=$(mds_daemons "$fs" active)
 
         while IFS= read -r mds_daemon; do
             [[ -n "$mds_daemon" ]] || continue
@@ -812,44 +1096,48 @@ except Exception:
         done <<< "$ACTIVE_MDS_DAEMONS"
     done <<< "$FS_NAMES"
 
+}
+
+collect_k8s_data() {
     # Kubernetes MDS/MON pod status e nodi: SOLO se l'ambiente Ceph rilevato
     # e' davvero Rook (CEPH_CMD instradato via kubectl + rook-ceph-tools).
     # Su cephadm/bare-metal con kubectl configurato per un cluster diverso,
     # raccogliere qui pod/nodi sbagliati genererebbe falsi OOM/Pending e
-    # sopprimerebbe CEPHADM_STRY_DAEMON in health.py.
-    if [[ "${MODE}" == "online" && "${CEPH_CMD[0]:-}" == "kubectl" ]] && \
-       run_timeout "$CMD_TIMEOUT" kubectl get deploy -n "$ROOK_NAMESPACE" rook-ceph-tools >/dev/null 2>&1; then
+    # sopprimerebbe CEPHADM_STRAY_DAEMON in health.py.
+    if [[ "${CEPH_CMD[0]:-}" == "kubectl" ]]; then
         echo ""
-        echo "[ Kubernetes MDS Pod Status ]"
+        echo "[ Kubernetes: pod MDS/MON, nodi, eventi ]"
         run_json_output "mds_pods_k8s.json" "errore o timeout, o cluster non-rook" \
             run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mds -o json
-
-        echo ""
-        echo "[ Kubernetes MON Pod Status / Node Scheduling ]"
         run_json_output "mon_pods_k8s.json" "errore o timeout, o cluster non-rook" \
             run_timeout "$CMD_TIMEOUT" kubectl get pods -n "$ROOK_NAMESPACE" -l app=rook-ceph-mon -o json
-
         run_json_output "nodes_k8s.json" "errore o timeout ignorato" \
             run_timeout "$CMD_TIMEOUT" kubectl get nodes -o json
+        # I problemi di mount dei volumi CSI sono eventi Kubernetes, in tutti
+        # i namespace: nel log di Ceph non compaiono. Serve il permesso di
+        # leggere gli eventi del cluster.
+        run_json_output "events_failedmount_k8s.json" "errore, timeout o permesso negato" \
+            run_timeout "$CMD_TIMEOUT" kubectl get events -A --field-selector reason=FailedMount -o json
+        run_json_output "events_provisioning_k8s.json" "errore, timeout o permesso negato" \
+            run_timeout "$CMD_TIMEOUT" kubectl get events -A --field-selector reason=ProvisioningFailed -o json
     elif command -v kubectl >/dev/null 2>&1; then
-        echo "INFO: salto raccolta pod/nodi Kubernetes: ambiente Ceph non Rook "
-        echo "      o rook-ceph-tools non verificato (${CEPH_CMD[0]:-})"
+        echo "INFO: salto raccolta pod/nodi Kubernetes: ambiente Ceph non Rook (${CEPH_CMD[0]:-})"
     fi
 }
 
-if [[ "$MODE" == "online" ]]; then
+collect_without_quorum() {
+    echo ""
+    echo "[ QUORUM MON NON DISPONIBILE: raccolta ridotta dai socket locali ]"
+    local entry
+    collect_mon_sockets
+    # I comandi verso il cluster resterebbero appesi: si segnano come saltati.
+    for entry in "${COLLECT_CMDS[@]}"; do
+        [[ "$entry" == \#* ]] || record_result "${entry%%|*}" "skipped_no_quorum"
+    done
+}
 
-    echo "+------------------------------------------------+"
-    echo "|  CEPH DATA COLLECTION v8.9                      |"
-    echo "+------------------------------------------------+"
-    echo "Timestamp:       $TIMESTAMP"
-    echo "Output:          $OUT_DIR"
-    echo "Comando Ceph:    $CMD_STR"
-    echo "Retention:       $KEEP_DAYS giorni"
-    echo "Sample interval: ${SAMPLE_INTERVAL}s (0 = disattivato)"
-    echo "Destinazione:    ${SCP_DEST:-(nessuna: archivio solo locale)}"
-    echo "=================================================="
-
+collect_from_cluster() {
+    local entry outfile args
     for entry in "${COLLECT_CMDS[@]}"; do
         if [[ "$entry" == \#* ]]; then
             echo ""; echo "[ ${entry#\#} ]"
@@ -868,34 +1156,45 @@ if [[ "$MODE" == "online" ]]; then
     collect_pool_settings
     collect_perf_sample
 
-    # Distinguere il fallimento del comando Ceph dall'assenza di slow ops:
-    # il vecchio `|| echo` scriveva "No slow ops detected" anche quando
-    # 'ceph health detail' non era riuscito.
-    slow_src="$OUT_DIR/.slow_ops_summary.txt.src"
-    slow_out="$OUT_DIR/slow_ops_summary.txt"
-    rm -f -- "$slow_src"
-    if health_detail_json=$(run_timeout "$CMD_TIMEOUT" "${CEPH_CMD[@]}" health detail -f json 2>/dev/null); then
-        if printf '%s\n' "$health_detail_json" | \
-            grep -i "slow\|request" > "$slow_src"; then
-            mv -f -- "$slow_src" "$slow_out"
-            echo "OK  slow_ops_summary.txt"
-            record_result "slow_ops_summary.txt" "ok"
-        else
-            rm -f -- "$slow_src"
+    # Dal file gia' raccolto: se manca, il comando e' fallito e non si puo'
+    # dichiarare "nessuna slow op".
+    local slow_out="$OUT_DIR/slow_ops_summary.txt"
+    if [[ -s "$OUT_DIR/health_detail.json" ]]; then
+        grep -i "slow\|request" "$OUT_DIR/health_detail.json" > "$slow_out" || \
             printf 'No slow ops detected\n' > "$slow_out"
-            echo "OK  slow_ops_summary.txt"
-            record_result "slow_ops_summary.txt" "ok"
-        fi
+        echo "OK  slow_ops_summary.txt"
+        record_result "slow_ops_summary.txt" "ok"
     else
-        rm -f -- "$slow_src"
         printf 'Comando ceph health detail non riuscito (timeout %ss)\n' "$CMD_TIMEOUT" > "$slow_out"
         echo "WARN slow_ops_summary.txt (ceph health detail fallito)"
         record_result "slow_ops_summary.txt" "warn"
     fi
 
     collect_mds_per_fs_data
+}
 
-    sanitize_auth_file
+if [[ "$MODE" == "online" ]]; then
+
+    echo "+------------------------------------------------+"
+    echo "|  CEPH DATA COLLECTION v8.9                      |"
+    echo "+------------------------------------------------+"
+    echo "Timestamp:       $TIMESTAMP"
+    echo "Output:          $OUT_DIR"
+    echo "Comando Ceph:    $CMD_STR"
+    echo "Retention:       $KEEP_DAYS giorni"
+    echo "Durata massima:  ${MAX_RUNTIME}s (0 = nessun limite)"
+    echo "Sample interval: ${SAMPLE_INTERVAL}s (0 = disattivato)"
+    echo "Destinazione:    ${SCP_DEST:-(nessuna: archivio solo locale)}"
+    echo "=================================================="
+
+    if ((NO_QUORUM)); then
+        collect_without_quorum
+    else
+        collect_from_cluster
+    fi
+    collect_k8s_data
+
+    sanitize_snapshot
     write_manifest
 
     # Pubblicazione atomica dello snapshot: la directory nascosta diventa
@@ -955,6 +1254,7 @@ else
     echo ""
     echo "# --- Comandi per-daemon MDS (ripetere per ogni daemon da 'ceph fs status <FS>') ---"
     echo "ceph tell mds.<DAEMON> perf dump -f json > $OUT_DIR/mds_perf_dump_<DAEMON>.json"
+    echo "ceph tell mds.<DAEMON> status -f json > $OUT_DIR/mds_status_<DAEMON>.json"
     echo "ceph tell mds.<DAEMON> cache status -f json > $OUT_DIR/mds_cache_status_<DAEMON>.json"
     echo "ceph tell mds.<DAEMON_ATTIVO> session ls -f json > $OUT_DIR/mds_session_ls_<DAEMON_ATTIVO>.json"
     echo "ceph tell mds.<DAEMON_ATTIVO> dump_blocked_ops -f json > $OUT_DIR/mds_blocked_ops_<DAEMON_ATTIVO>.json"
@@ -963,9 +1263,14 @@ else
     echo "kubectl get pods -n $ROOK_NAMESPACE -l app=rook-ceph-mds -o json > $OUT_DIR/mds_pods_k8s.json"
     echo "kubectl get pods -n $ROOK_NAMESPACE -l app=rook-ceph-mon -o json > $OUT_DIR/mon_pods_k8s.json"
     echo "kubectl get nodes -o json > $OUT_DIR/nodes_k8s.json"
+    echo "kubectl get events -A --field-selector reason=FailedMount -o json > $OUT_DIR/events_failedmount_k8s.json"
+    echo "kubectl get events -A --field-selector reason=ProvisioningFailed -o json > $OUT_DIR/events_provisioning_k8s.json"
 
     echo ""
     echo "=================================================="
+    echo "ATTENZIONE: in modalita' manuale i segreti NON vengono rimossi. Prima di"
+    echo "condividere i file togliere le chiavi da auth.json e le password da config_dump.json."
+    echo ""
     echo "Dopo aver copiato i file, esegui il packaging con:"
     echo "  tar -czf $HISTORY_DIR/ceph_snapshot_${TIMESTAMP}.tar.gz -C $HISTORY_DIR $TIMESTAMP"
     echo "  scp -P ${SCP_PORT} -i ${SCP_KEY} $HISTORY_DIR/ceph_snapshot_${TIMESTAMP}.tar.gz ${SCP_TARGET}"

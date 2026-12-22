@@ -45,10 +45,6 @@ def analyze(data):
         if total and inside < total:
             result["risk"] += 15
             result["messages"].append(f"OSD out: {total - inside} su {total}")
-        if stat.get("full") is True or stat.get("nearfull") is True:
-            result["risk"] += 40
-            result["messages"].append("Cluster full/nearfull secondo osd stat")
-            result["suggestions"].append("Liberare capacita' prima di pianificare recovery o reweight")
 
     nearfull_hosts = []
     for node in hosts:

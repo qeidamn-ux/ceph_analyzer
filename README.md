@@ -14,15 +14,20 @@ with deep coverage of CephFS, MDS, OSD, MON, CRUSH, pools, and capacity.
 - **30+ analysis modules** covering OSD, PG, MON, MGR, CRUSH, pools, capacity,
   performance, CephFS/MDS, Kubernetes pod scheduling, and more.
 - **20 correlation rules (R1-R20)** that cross-reference normalized facts to
-  produce root-cause diagnoses with confidence scores and evidence.
+  suggest a likely cause, with the evidence behind it. The `confidence` value
+  is a fixed a-priori weight per rule, not a measured probability.
 - **Historical trend analysis** — compare snapshots over time, track MDS trim
   backlog, deadlock age, and capacity growth.
-- **Scoring engine** — single 0-100 score with primary + weighted-secondary
-  aggregation; suitable for CI gates (`--fail-under`).
+- **Scoring engine** — risk per area (data, space, MON, CephFS, ...) and a single
+  0-100 score; a fault seen by several modules of one area counts once.
 - **Zero runtime dependencies** — pure Python 3.9+ standard library.
 - **Defensive parsing** — every module handles missing or malformed JSON
   gracefully; no crash on partial snapshots.
-- **Reef / Squid compatible** — handles format differences across Ceph versions.
+- **Tested on Squid 19.2.3** — parsers are checked against real snapshots of a
+  lab cluster. Reef formats are handled but not covered by real snapshots, and
+  Tentacle and Umbrella are recognised only by version number.
+- **Works when it matters** — reduced collection without MON quorum, and no
+  waiting on a missing or hung MGR.
 
 ---
 
@@ -83,27 +88,25 @@ python3 history_analyze.py --export
 
 ## Sample Output
 
+Shortened output for `tests/fixtures/snapshots/osd_down` (one OSD out of four
+stopped). Modules with the highest risk come first.
+
 ```
-Input directory: data/latest_run
+=== Ceph Enterprise Weekly Report ===
 
-=== HEALTH ===
-  [OK] Cluster health: HEALTH_OK
-
-=== OSD ===
-  [OK] 12 OSDs: 12 up, 12 in
-
-=== PG ===
-  [OK] 256 PGs: 256 active+clean
-
-=== CRUSH ===
-  [OK] CRUSH topology balanced across 3 hosts
-
+[HEALTH] rischio 40
+  - [HEALTH_WARN] OSD_DOWN: 1 osds down
+  - [HEALTH_WARN] OSD_HOST_DOWN: 1 host (1 osds) down
 ...
+[OSD] rischio 40
+  - CRITICO: OSD DOWN: osd.3
+...
+=== CORRELAZIONI (Fase 3 — facts-only) ===
 
-SCORE: 95/100
+Regole valutate: 20; match: 0; ...
 
-=== DIAGNOSIS ===
-  No active diagnoses.
+Rischio per area (la prima pesa per intero, le altre un quarto): dati 40, eventi 15
+FINAL SCORE: 56/100
 ```
 
 ---
@@ -111,7 +114,7 @@ SCORE: 95/100
 ## Architecture
 
 ```
-collect.sh           Data collection (45+ JSON files)
+collect.sh           Data collection (45+ JSON files, secrets removed)
     |
     v
 data/latest_run/     Current snapshot
@@ -120,7 +123,7 @@ data/history/        Historical snapshots (30-day retention)
     v
 core/loader.py       Load & validate JSON
 core/facts.py        Normalize into structured facts
-core/scoring.py      Aggregate risk (primary + 25% secondary)
+core/scoring.py      Risk per area, then 0-100 score
 core/correlator.py   20 diagnosis rules (R1-R20)
 core/report.py       Console / JSON output
     |
@@ -167,6 +170,7 @@ ceph_analyzer/
 │   ├── ...                 # (see modules/ for full list)
 │   └── _common.py          # Shared utilities
 ├── tests/                  # Test suite (pytest)
+│   └── fixtures/snapshots/ # Anonymised lab snapshots, healthy and broken
 ├── data/                   # Collected snapshots
 │   ├── latest_run/         # Symlink to latest snapshot
 │   └── history/            # Historical snapshots
@@ -206,16 +210,15 @@ pytest tests/test_core.py -v
 
 ---
 
-## Using Sample Data
+## Trying It Without a Cluster
 
-A synthetic sample snapshot is included for quick evaluation:
+`tests/fixtures/snapshots/` holds ten anonymised snapshots of a Squid 19.2.3 lab
+cluster, healthy and broken (see [its README](tests/fixtures/README.md)):
 
 ```bash
-python3 analyze.py --data-dir data/sample
+python3 analyze.py --no-history --data-dir tests/fixtures/snapshots/healthy
+python3 analyze.py --no-history --data-dir tests/fixtures/snapshots/nfs_crash
 ```
-
-This uses fabricated data that mimics a healthy 12-OSD Ceph Reef cluster
-with CephFS enabled. No real cluster data is included.
 
 ---
 
@@ -233,6 +236,9 @@ with CephFS enabled. No real cluster data is included.
 | Kubernetes | csi_cephfs, mds_pods, mon_scheduling | Medium |
 | Configuration | config, version, balancer | Light |
 
+Not covered: RBD, RGW and OpenStack client permissions; Rook OSD, MGR, CSI and
+operator pods; the CephCluster resource.
+
 ---
 
 ## Correlation Rules (R1-R20)
@@ -241,24 +247,24 @@ with CephFS enabled. No real cluster data is included.
 |------|-------------|
 | R1 | Single slow OSD with BlueStore alert |
 | R2 | Multiple slow OSDs — shared bottleneck |
-| R3 | Alert resolved (improving outlier) |
-| R4 | Recovery blocked by nearfull OSD |
-| R5 | PG inconsistencies in weak replica pools |
-| R6 | Degraded PG with OSD out, no active recovery |
-| R7 | Clock skew preventing MON quorum |
-| R8 | Quorum loss with MON pod Pending |
-| R9 | Quorum loss with K8s node NotReady |
-| R10 | MGR unavailable blocking dependent modules |
-| R11 | MON pod scheduling issues |
-| R12 | MDS cache trend anomaly |
-| R13 | MDS deadlock detected |
-| R14 | MDS client session anomaly |
-| R15 | Crash events correlated with log errors |
-| R16 | Capacity trend analysis (historical) |
-| R17 | Pool autoscale misconfiguration |
-| R18 | Orchestrator daemon failures |
-| R19 | NFS cluster without module enabled |
-| R20 | Health status transition between snapshots |
+| R3 | Slow op alert that is transient or already over |
+| R4 | Recovery blocked by lack of space (`backfill_toofull`, `recovery_toofull`) |
+| R5 | Inconsistent PGs on pools with reduced redundancy |
+| R6 | Degraded PGs with an OSD out and no active recovery |
+| R7 | Clock skew with one or more MONs out of quorum |
+| R8 | MON out of quorum and its pod not scheduled (Rook) |
+| R9 | MON out of quorum and Kubernetes node not Ready (Rook) |
+| R10 | MGR unavailable or not answering |
+| R11 | `CEPHADM_STRAY_HOST` false positive on Rook |
+| R12 | MDS cache growing while journal trim is behind |
+| R13 | Live client holding an MDS lock |
+| R14 | CSI CephFS credentials without `mds` caps and failed mounts (Rook) |
+| R15 | MDS crash after a restart or OOM |
+| R16 | Capacity running out over several snapshots |
+| R17 | Manual PG sizing not consistent with the autoscaler target |
+| R18 | Daemon not restarted after a crash (cephadm) |
+| R19 | NFS service present with the `nfs` MGR module off |
+| R20 | HEALTH transition together with a latency jump |
 
 Each rule also carries a runbook identifier (`RB-01` ... `RB-20`); see
 [docs/runbooks.md](docs/runbooks.md) for the initial checks and actions.
@@ -278,14 +284,14 @@ Each rule also carries a runbook identifier (`RB-01` ... `RB-20`); see
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on adding modules,
-writing tests, and submitting pull requests.
+See [docs/adding-modules.md](docs/adding-modules.md) for adding modules and
+writing tests.
 
 ## Security
 
 See [SECURITY.md](SECURITY.md) for the security policy and how to report
-vulnerabilities. The collector redacts secrets from `auth.json` before
-packaging snapshots.
+vulnerabilities. The collector removes secrets from every file before packaging
+a snapshot; host names, addresses, pool and client names stay in it.
 
 ## License
 

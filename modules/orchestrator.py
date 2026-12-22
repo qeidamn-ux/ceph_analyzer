@@ -1,38 +1,13 @@
 """Moduli MGR, orchestratore cephadm e contesto Rook/NFS.
 
-Consuma mgr_modules.json, orch_*.json e nfs_cluster_ls.json, già raccolti
-ma inutilizzati. Riconosce i comandiorch non applicabili a cluster Rook
+Consuma mgr_modules.json, orch_*.json e nfs_cluster_ls.json. Riconosce i comandi orch non applicabili a cluster Rook
 per evitare falsi positivi (R11).
 """
 
-from ._common import as_dict, as_list, as_number, data_hosts
+from ._common import as_dict, as_list, as_number, data_hosts, is_rook, mgr_modules
 
 GOOD_STATUS = {"running", "ok", "completed", "created", "active", "healthy"}
 BAD_WORDS = ("error", "stopped", "failed", "inactive", "down")
-
-
-def _module_state(data):
-    raw = data.get("mgr_modules")
-    enabled, disabled = set(), set()
-    if isinstance(raw, dict):
-        enabled = {str(item) for item in as_list(raw.get("enabled_modules"), ("enabled_modules",))}
-        disabled = {str(item) for item in as_list(raw.get("disabled_modules"), ("disabled_modules",))}
-        for entry in as_list(raw.get("modules"), ("modules",)):
-            if not isinstance(entry, dict):
-                continue
-            name = str(entry.get("name", entry.get("module_name", "")))
-            if not name:
-                continue
-            (enabled if entry.get("enabled") else disabled).add(name)
-    else:
-        for entry in as_list(raw):
-            if isinstance(entry, str):
-                enabled.add(entry)
-            elif isinstance(entry, dict):
-                name = str(entry.get("name", entry.get("module_name", "")))
-                if name:
-                    (enabled if entry.get("enabled") else disabled).add(name)
-    return enabled, disabled
 
 
 # 'ceph orch ps -f json' (cephadm) scrive 'status' come intero
@@ -101,12 +76,11 @@ def analyze(data):
         "suggestions": [],
     }
 
-    enabled, disabled = _module_state(data)
+    enabled, disabled = mgr_modules(data.get("mgr_modules"))
     bad = _bad_daemons(data)
     clusters = _clusters(data)
     mgr = as_dict(data.get("mgr_dump"))
-    pods = as_list(as_dict(data.get("mon_pods_k8s")).get("items"), ("items",))
-    is_rook = bool(pods)
+    rook = is_rook(data)
     has_orch = bool(_bad_daemons(data) or data.get("orch_ls") or data.get("orch_host_ls"))
 
     if not enabled and not disabled and not has_orch and not clusters:
@@ -148,7 +122,7 @@ def analyze(data):
 
     mgr_stat = as_dict(data.get("mgr_stat"))
     if mgr_stat:
-        active = mgr_stat.get("active", mgr_stat.get("active_name", "?"))
+        active = mgr_stat.get("active_name", mgr_stat.get("active")) or "nessuno"
         standby = int(as_number(mgr_stat.get("num_standby", mgr_stat.get("standbys", 0))))
         result["messages"].append(f"mgr stat: attivo {active}, standby {standby}")
         if mgr_stat.get("available") is False and mgr.get("available") is not False:
@@ -157,11 +131,10 @@ def analyze(data):
         if "num_standby" in mgr_stat and standby == 0:
             result["risk"] += 15
             result["messages"].append("Nessun MGR standby: il guasto del MGR attivo blocca moduli e orch")
-            result["suggestions"].append("Verificare la configurazione degli standby MGR")
 
-    if is_rook and not has_orch:
+    if rook and not has_orch:
         result["messages"].append("Cluster Rook rilevato: i comandi 'ceph orch' non sono applicabili (R11)")
-    elif not is_rook and not has_orch:
+    elif not rook and not has_orch:
         result["messages"].append("Nessun daemon cephadm rilevato dai file orch_*.json")
 
     if result["risk"] == 0:

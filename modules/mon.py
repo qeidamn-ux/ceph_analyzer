@@ -17,6 +17,13 @@ def analyze(data):
 
     result["messages"].append(f"Monitor nel cluster: {len(mons)}")
 
+    if isinstance(quorum_raw, list) and "quorum" in mon_dump and not quorum:
+        # Elenco presente ma vuoto: lo dichiara il MON stesso (mon_status).
+        result["risk"] = 100
+        result["messages"].append(f"CRITICO: nessun quorum, 0/{len(mons)} monitor: il cluster non risponde ai client")
+        result["suggestions"].append("Ripristinare i MON mancanti: serve la maggioranza, non toccare gli OSD")
+        return result
+
     if not quorum:
         result["risk"] = 25
         result["messages"].append("Quorum non disponibile (dati non disponibili)")
@@ -38,8 +45,8 @@ def analyze(data):
             out_of_quorum.append(str(name))
 
     if len(quorum_set) < required:
-        result["risk"] += 50
-        result["messages"].append(f"ATTENZIONE: Quorum incompleto ({len(quorum_set)}/{len(mons)}, servono {required})")
+        result["risk"] = 100
+        result["messages"].append(f"CRITICO: Quorum perso ({len(quorum_set)}/{len(mons)}, servono {required})")
         if out_of_quorum:
             result["messages"].append("Monitor fuori quorum: " + ", ".join(out_of_quorum))
         result["suggestions"].append("Verificare connettività o demoni mon sui nodi offline")
@@ -50,5 +57,16 @@ def analyze(data):
             )
         else:
             result["messages"].append("Tutti i monitor sono in quorum")
+
+        if len(mons) == 1:
+            result["risk"] = 30
+            result["messages"].append("Un solo monitor: la sua perdita ferma tutto il cluster")
+            result["suggestions"].append("Portare i monitor a 3 su host diversi")
+        elif len(quorum_set) == required:
+            result["risk"] = 25
+            result["messages"].append("Nessun margine: la perdita di un altro monitor fa cadere il quorum")
+            result["suggestions"].append(
+                "Portare i monitor a 3 su host diversi" if len(mons) == 2 else "Ripristinare i monitor fuori quorum"
+            )
 
     return result

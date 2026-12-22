@@ -1,0 +1,1 @@
+{"time_skew_status":{"a":{"skew":0,"latency":0,"health":"HEALTH_OK"},"b":{"skew":0,"latency":0.00117795,"health":"HEALTH_OK"}},"timechecks":{"epoch":10,"round":2,"round_status":"finished"}}

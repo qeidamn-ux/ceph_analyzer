@@ -118,34 +118,32 @@ def analyze(data):
                 primary = acting[0] if acting else "unknown"
                 result["messages"].append(f" -> PG inconsistente: {pg_id} (OSD Primario: {primary})")
 
-        result["suggestions"].append("Eseguire: ceph pg repair <pg_id> per ogni PG inconsistente")
+        result["suggestions"].append(
+            "Prima capire quale copia e' errata: 'rados list-inconsistent-obj <pg_id> --format=json-pretty' "
+            "e SMART/log degli OSD coinvolti"
+        )
+        result["suggestions"].append(
+            "Solo dopo, 'ceph pg repair <pg_id>' sul singolo PG: su un disco che sta cedendo la riparazione "
+            "va fatta dopo averlo escluso"
+        )
 
-    # Stato OK se tutto è pulito
-    # --------------------------------------------------
-    # 🆕 MISPLACED OBJECTS ANALYSIS (robusto multi-versione)
-    # --------------------------------------------------
+    # 'pg stat' riporta misplaced_objects/_total/_ratio solo quando ce ne sono.
+    misplaced_objects = _as_count(pg_summary.get("misplaced_objects", 0))
+    ratio = pg_summary.get("misplaced_ratio")
+    if not isinstance(ratio, (int, float)) or isinstance(ratio, bool):
+        total = _as_count(pg_summary.get("misplaced_total", 0))
+        ratio = misplaced_objects / total if total else 0
 
-    num_objects = _as_count(pg_stat.get("num_objects", 0) or pg_summary.get("num_objects", 0))
-    misplaced_objects = _as_count(pg_stat.get("num_objects_misplaced", 0) or pg_summary.get("num_objects_misplaced", 0))
-
-    if num_objects > 0 and misplaced_objects > 0:
-        ratio = misplaced_objects / num_objects
-
-        # 🟡 basso → informativo
-        if ratio < 0.01:
-            result["messages"].append(f"{misplaced_objects} oggetti misplaced (normale durante rebalance)")
-
-        # 🟠 medio → warning
-        elif ratio < 0.05:
-            result["risk"] += 10
-            result["messages"].append(f"{misplaced_objects} oggetti misplaced (rebalance attivo)")
-            result["suggestions"].append("Monitorare completamento rebalance (ceph -s)")
-
-        # 🔴 alto → problema serio
+    if misplaced_objects > 0:
+        # Un oggetto misplaced ha tutte le sue copie, solo nel posto sbagliato:
+        # e' lavoro in corso (nodo aggiunto, reweight), non un rischio per i dati.
+        text = f"{misplaced_objects} oggetti misplaced ({ratio:.1%})"
+        if ratio < 0.05:
+            result["messages"].append(f"{text}: normale durante un ribilanciamento")
         else:
-            result["risk"] += 25
-            result["messages"].append(f"CRITICO: {misplaced_objects} oggetti misplaced elevati")
-            result["suggestions"].append("Verificare OSD, rete backend e distribuzione CRUSH")
+            result["risk"] += 10
+            result["messages"].append(f"{text}: ribilanciamento ampio in corso")
+            result["suggestions"].append("Seguire l'avanzamento con 'ceph -s'; se non cala verificare gli OSD")
     if not_clean > 0 and not degraded:
         result["messages"].append(
             f"{not_clean} PG attivi ma non clean (remapped/backfill/recovery): "
