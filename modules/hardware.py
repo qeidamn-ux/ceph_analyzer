@@ -92,9 +92,7 @@ def analyze(data):
                 f"Più OSD lenti sullo stesso host ({', '.join('osd.' + i for i in sorted(slow))}) "
                 "— possibile bottleneck condiviso (R2)"
             )
-            result["suggestions"].append(
-                "Verificare rete, controller e carico dell'host prima di sostituire i dischi"
-            )
+            result["suggestions"].append("Verificare rete, controller e carico dell'host prima di sostituire i dischi")
 
         models = {
             as_dict(metadata.get(osd_id)).get("device_model")

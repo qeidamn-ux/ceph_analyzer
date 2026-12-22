@@ -441,9 +441,7 @@ def _quorum(data):
         "quorum": sorted(quorum),
         "total": total,
         "quorum_ok": bool(required) and len(quorum) >= required,
-        "mismatch": bool(
-            dump_has_quorum and status_has_quorum and dump_quorum != status_quorum
-        ),
+        "mismatch": bool(dump_has_quorum and status_has_quorum and dump_quorum != status_quorum),
     }
 
 
@@ -656,11 +654,7 @@ def _cephfs(data, events, module_signals):
 
     trend_signals = as_dict(module_signals.get("MDS CACHE TREND"))
     growing = sorted(
-        {
-            value
-            for value in as_list(trend_signals.get("cache_growing"))
-            if isinstance(value, str) and value
-        }
+        {value for value in as_list(trend_signals.get("cache_growing")) if isinstance(value, str) and value}
     )
 
     mds_restarts = [line for line in events["log_restarts"] if "mds" in line.lower()]
@@ -808,20 +802,13 @@ def build_facts(data, module_results=None, history=None):
 
     stat = as_dict(data.get("osd_stat"))
     latency_jump = bool(
-        second
-        and any(
-            _is_latency_jump(latency[oid], value)
-            for oid, value in second.items()
-            if oid in latency
-        )
+        second and any(_is_latency_jump(latency[oid], value) for oid, value in second.items() if oid in latency)
     )
     if not second:
         history_latencies = [point["latency_ms"] for point in _history_context(history)]
         if len(history_latencies) >= 2:
             old, recent = history_latencies[-2], history_latencies[-1]
-            latency_jump = any(
-                _is_latency_jump(old.get(oid, 0), recent.get(oid, 0)) for oid in old
-            )
+            latency_jump = any(_is_latency_jump(old.get(oid, 0), recent.get(oid, 0)) for oid in old)
 
     available = {
         key: bool(data.get(key))

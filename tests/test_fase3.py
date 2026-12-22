@@ -549,9 +549,7 @@ def test_facts_quorum_requires_explicit_nonempty_quorum_and_detects_mismatch():
     assert status_empty_dump_missing["clock"]["quorum_ok"] is False
     assert status_empty_dump_missing["clock"]["quorum_mismatch"] is False
 
-    only_dump = build_facts(
-        data(mon_dump={"mons": [{"rank": 0}], "quorum": [0]}, quorum_status={})
-    )
+    only_dump = build_facts(data(mon_dump={"mons": [{"rank": 0}], "quorum": [0]}, quorum_status={}))
     assert only_dump["clock"]["quorum"] == [0]
     assert only_dump["clock"]["quorum_ok"] is True
     assert only_dump["clock"]["quorum_mismatch"] is False
@@ -603,9 +601,7 @@ def test_latency_jump_ignores_zero_baseline_in_second_sample_and_history():
 def test_every_rule_has_a_documented_runbook():
     from pathlib import Path
 
-    runbooks_doc = (Path(__file__).resolve().parents[1] / "docs" / "runbooks.md").read_text(
-        encoding="utf-8"
-    )
+    runbooks_doc = (Path(__file__).resolve().parents[1] / "docs" / "runbooks.md").read_text(encoding="utf-8")
     runbook_ids = [rule.runbook for rule in RULES]
     assert len(set(runbook_ids)) == len(RULES)
     for runbook_id in runbook_ids:
@@ -682,9 +678,7 @@ def test_cli_exits_3_on_correlator_rule_error(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(app)
     monkeypatch.setattr(correlator, "RULES", list(correlator.RULES) + [bad_rule])
 
-    exit_code = analyze.main(
-        ["--data-dir", str(snapshot), "--no-history", "--json"]
-    )
+    exit_code = analyze.main(["--data-dir", str(snapshot), "--no-history", "--json"])
 
     assert exit_code == 3
     payload = json.loads(capsys.readouterr().out)

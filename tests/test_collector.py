@@ -235,7 +235,7 @@ def test_collector_discards_empty_and_invalid_json_outputs(tmp_path):
         tmp_path,
         "ceph",
         "#!/bin/sh\n"
-        "case \"$*\" in\n"
+        'case "$*" in\n'
         "  *'-s -f json'*) : ;;\n"
         "  *'versions -f json'*) printf 'not json' ;;\n"
         "  *'-f json'*) printf '{}' ;;\n"
@@ -261,10 +261,10 @@ def test_collector_sanitizes_per_filesystem_and_daemon_names(tmp_path):
         tmp_path,
         "ceph",
         "#!/bin/sh\n"
-        "case \"$*\" in\n"
+        'case "$*" in\n'
         "  *'fs ls -f json'*) printf '[{\"name\":\"fs/one name\"}]' ;;\n"
-        "  *'fs status'*) printf '{\"mdsmap\":[{\"name\":\"mds/a b\",\"state\":\"active\"}]}' ;;\n"
-        "  *'-s -f json'*) printf '{\"health\":{\"status\":\"HEALTH_OK\"}}' ;;\n"
+        '  *\'fs status\'*) printf \'{"mdsmap":[{"name":"mds/a b","state":"active"}]}\' ;;\n'
+        '  *\'-s -f json\'*) printf \'{"health":{"status":"HEALTH_OK"}}\' ;;\n'
         "  *'versions -f json'*) printf '{\"overall\":{\"ceph version 19.2.0 squid\":1}}' ;;\n"
         "  *'-f json'*) printf '{}' ;;\n"
         "esac\n"
